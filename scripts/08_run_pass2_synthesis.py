@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
 import sys
 
@@ -11,7 +10,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from func.shared.ai_provider import IMAGE_DETAILS, ProviderError, build_provider, provider_defaults, resolve_ai_settings  # noqa: E402
+from func.shared.ai_provider import (  # noqa: E402
+    IMAGE_DETAILS, SUPPORTED_PROVIDERS, ProviderError, request_model,
+    build_provider, provider_defaults, resolve_ai_settings,
+)
 from func.shared.env_loader import load_project_env  # noqa: E402
 from func.shared.pipeline_common import setup_pipeline_logging, update_run_status  # noqa: E402
 from func.shared.runtime_paths import configured_project_root  # noqa: E402
@@ -36,7 +38,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--init", required=True)
     parser.add_argument("--candidate-id")
     parser.add_argument("--dry-run", action="store_true", help="Validate Step08 input and deterministic question IDs without an API call or output write.")
-    parser.add_argument("--provider", choices=["openai", "codex_cli", "openai_compatible"], default=None)
+    parser.add_argument("--provider", choices=sorted(SUPPORTED_PROVIDERS), default=None)
     parser.add_argument("--model", default=None)
     parser.add_argument("--image-detail", choices=sorted(IMAGE_DETAILS), default=None)
     parser.add_argument("--reasoning-effort-pass2", choices=["none", "minimal", "low", "medium", "high", "xhigh", "max"], default=None)
@@ -58,41 +60,32 @@ def _config(args: argparse.Namespace) -> dict[str, str]:
     # Step08 model selection is controlled only by the project env file.
     if args.model is not None:
         raise ValueError(
-            "Step08 model selection is env-file-only; edit AIFS_MODEL_STEP08 in envi/api_keys.env and do not pass --model"
+            "Step08 model selection is env-file-only; edit the selected provider's MODEL_STEP08 (CODEX_, AGY_ or AIFS_) in envi/api_keys.env and do not pass --model"
         )
     settings = resolve_ai_settings(
         cli_provider=args.provider,
         cli_model=None,
         cli_image_detail=args.image_detail,
-        cli_reasoning_efforts={"pass2_synthesis": args.reasoning_effort_pass2},
-        reasoning_defaults={"pass2_synthesis": "medium"},
+        cli_reasoning_efforts={
+            "pass2_synthesis": args.reasoning_effort_pass2,
+            "pass2_synthesis_repair": args.reasoning_effort_repair,
+        },
+        reasoning_defaults={"pass2_synthesis": "medium", "pass2_synthesis_repair": "high"},
         env_load=env_load,
         model_env_names=("AIFS_MODEL_STEP08",),
     )
     if settings.model.source != "env_file":
         raise ValueError(
             "Step08 model must come from envi/api_keys.env only; "
-            f"resolved source={settings.model.source!r}. Configure AIFS_MODEL_STEP08 in the project env file and remove process-environment model overrides."
+            f"resolved source={settings.model.source!r}. Configure the selected provider's MODEL_STEP08 (CODEX_, AGY_ or AIFS_) in the project env file and remove process-environment model overrides."
         )
 
-    repair_env = {
-        "openai": "OPENAI_REASONING_EFFORT_PASS2_SYNTHESIS_REPAIR",
-        "codex_cli": "CODEX_REASONING_EFFORT_PASS2_SYNTHESIS_REPAIR",
-        "openai_compatible": "OPENAI_COMPATIBLE_REASONING_EFFORT_PASS2_SYNTHESIS_REPAIR",
-    }.get(settings.provider.value)
-    repair_reasoning = (
-        args.reasoning_effort_repair
-        or (os.getenv(repair_env) if repair_env else None)
-        or "high"
-    ).strip()
-    if repair_reasoning not in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
-        raise ValueError(f"unsupported Step08 repair reasoning effort: {repair_reasoning}")
     return {
         "provider": settings.provider.value,
         "model": settings.model.value,
         "image_detail": settings.image_detail.value,
         "reasoning_effort": settings.reasoning_efforts["pass2_synthesis"].value,
-        "repair_reasoning_effort": repair_reasoning,
+        "repair_reasoning_effort": settings.reasoning_efforts["pass2_synthesis_repair"].value,
     }
 
 
@@ -101,16 +94,19 @@ def main(argv: list[str] | None = None) -> int:
     logger = setup_pipeline_logging(ROOT, args.init, "step08")
     try:
         config = _config(args)
+        model = request_model(config["provider"], config["model"], config["reasoning_effort"])
+        repair_model = request_model(config["provider"], config["model"], config["repair_reasoning_effort"])
         summary = dry_run_summary(ROOT, args.init, candidate_id=args.candidate_id)
         candidate_count = len(summary["candidates"])
         ai_processed_count = summary["expected_api_calls"]
         logger.info(
-            "STEP08_START init=%s candidate=%s provider=%s model=%s reasoning_effort=%s repair_reasoning_effort=%s candidates=%s max_api_candidates=%s timeout_seconds=%s max_retries=%s candidate_result_reuse=%s",
+            "STEP08_START init=%s candidate=%s provider=%s model=%s reasoning_effort=%s repair_model=%s repair_reasoning_effort=%s candidates=%s max_api_candidates=%s timeout_seconds=%s max_retries=%s candidate_result_reuse=%s",
             args.init,
             args.candidate_id or "ALL",
             config["provider"],
-            config["model"],
+            model,
             config["reasoning_effort"],
+            repair_model,
             config["repair_reasoning_effort"],
             candidate_count,
             ai_processed_count,
@@ -132,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.candidate_id is None:
             update_run_status(root=ROOT, init=args.init, step="step08", status="running", summary={
                 "candidates": candidate_count,
-                "model": config["model"],
+                "model": model, "repair_model": repair_model,
                 "reasoning_effort": config["reasoning_effort"],
                 "repair_reasoning_effort": config["repair_reasoning_effort"],
             })
@@ -241,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.candidate_id is None:
             update_run_status(root=ROOT, init=args.init, step="step08", status="completed", summary={
                 "candidates": len(result["candidates"]),
-                "model": config["model"],
+                "model": model, "repair_model": repair_model,
                 "reasoning_effort": config["reasoning_effort"],
                 "repair_reasoning_effort": config["repair_reasoning_effort"],
                 "reused_candidates": len(reused_candidates),

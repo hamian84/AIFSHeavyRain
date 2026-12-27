@@ -309,3 +309,35 @@ def semantic_capability_registry(catalog: dict[str, Any]) -> dict[str, Any]:
         "contract_version": capability_contract_version(catalog),
         "diagnostics": diagnostics,
     }
+
+
+def physical_evidence_semantics(identifiers: set[str]) -> dict[str, str]:
+    """Describe only conventions relevant to the supplied images and quantities."""
+    semantics = {}
+    if identifiers & {
+        "QL_MSLP_WIND10", "QL_TCW_WIND850", "QL_MOISTURE_FLUX850_WIND850",
+        "QL_CONVERGENCE925_WIND925", "QL_JET300_Z300", "wind_vector_850",
+        "wind_vector_925", "wind_vector_300", "wind_vector_10m",
+    }:
+        semantics["wind_direction"] = (
+            "실제 바람 화살표의 화살촉은 바람이 향하는 방향이며, 풍향(서풍·북서풍 등)은 불어오는 방향입니다. "
+            "기대 풍향과 화살표를 비교할 때 180도 반대인 동일 기준으로 환산하십시오. "
+            "동쪽으로 향하면 서풍, 남동쪽으로 향하면 북서풍, 북동쪽으로 향하면 남서풍입니다. "
+            "U는 동향, V는 북향이 양수이며 풍향각은 북쪽 0도에서 시계 방향으로 atan2(-U, -V)를 환산한 값입니다. "
+            "영상에서 여러 방향이 섞이거나 미세 방위가 불분명하면 위치별 방향 범위나 불확실성을 표시하십시오. "
+            "풍향 일치와 공급원에서 후보영역까지의 공간적 연결은 각각 평가하십시오."
+        )
+    if identifiers & {"QL_OMEGA700_Z500", "omega_700", "omega700_pa_s", "omega_cross_section", "omega_time_height"}:
+        semantics["raw_omega"] = (
+            "지도와 단면의 원본 기압연직속도 omega(Pa s-1)는 음수가 상승, 양수가 하강입니다. "
+            "음수가 0에 접근하면 상승 약화, 음수가 더 작아지면 상승 강화입니다. "
+            "파생 상승운동 강도 max(-omega, 0)와 원본 부호·하강 해석을 구분하십시오."
+        )
+    if identifiers & {"convergence925_1e5_s", "QL_CONVERGENCE925_WIND925", "horizontal_convergence_925"}:
+        semantics["horizontal_convergence"] = (
+            "수평 수렴은 -div(V)이며 10⁻⁵ s⁻¹ 단위로 양수가 수렴, 음수가 발산입니다. "
+            "양수 증가/감소는 수렴 강화/약화, 음수가 더 작아짐/0에 접근함은 발산 강화/약화입니다. "
+            "부호가 바뀌면 방향 전환으로 설명하십시오. 표시 정밀도로 차이가 분명하지 않으면 강약 변화를 단정하지 마십시오. "
+            "다수결의 '수렴 강화 아님' 집계와 권역별 물리적 전이를 함께 확인하십시오."
+        )
+    return semantics

@@ -61,6 +61,7 @@ export AIFS_SCRIPT_DIR AIFS_FUNC_DIR
 export AIFS_DAIN_DIR AIFS_DAIO_DIR AIFS_DAOU_DIR
 export AIFS_DABA_DIR AIFS_PROMPTS_DIR AIFS_ENVI_DIR
 export AIFS_LOG_DIR AIFS_TMP_DIR AIFS_API_ENV_FILE AIFS_WEB_ROOT
+export AGY_CLI_FORCE_FILE_TOKEN_STORAGE
 
 #--------------------------------------------------------------------
 #####################################################################

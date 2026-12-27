@@ -11,11 +11,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+from math import isfinite
 from pathlib import Path
 from typing import Any, Iterable
 
+from func.shared.aifs_data import valid_time_utc
+from func.shared.ai_provider import request_model
 from func.shared.pass2_common import Pass2PipelineError, load_json_object, validate_schema
 from func.shared.pipeline_common import now_utc, sha256sum, write_json
+from func.shared.runtime_paths import resolve_logical_ref
 
 
 PROVENANCE_SCHEMA_NAME = "step04_analysis_provenance.schema.json"
@@ -60,10 +64,14 @@ def _stage_configuration(
     if not isinstance(configuration, dict):
         configuration = {}
     provider = checkpoint.get("provider") or configuration.get("provider")
+    model = _nullable_string(checkpoint.get("model"))
+    effort = _reasoning_effort(configuration, stage)
+    if model and effort:
+        model = request_model(provider, model, effort)
     return {
         "provider": _nullable_string(provider),
-        "model": _nullable_string(checkpoint.get("model")),
-        "reasoning_effort": _reasoning_effort(configuration, stage),
+        "model": model,
+        "reasoning_effort": effort,
         "image_detail": _nullable_string(configuration.get("image_detail")),
         "api_family": _nullable_string(configuration.get("api_family")),
         "endpoint_id": _nullable_string(configuration.get("endpoint_id")),
@@ -262,6 +270,47 @@ def _sha256_json(value: Any) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def operational_direct_signal_audit(
+    root: Path, request: dict[str, Any], result: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Use the Step04 coverage rules on the final candidates and original Step02 source."""
+    overview_ref = request.get("overview_data_ref")
+    overview_hash = request.get("overview_data_sha256")
+    package_id = request.get("package_id")
+    support_catalog = request.get("support_catalog")
+    init = request.get("init")
+    if (
+        not all(isinstance(value, str) and value for value in (overview_ref, overview_hash, init, package_id))
+        or package_id != result.get("package_id")
+        or not isinstance(support_catalog, dict)
+        or not isinstance(support_catalog.get("direct_precipitation_peak_anchor"), dict)
+    ):
+        return None
+    overview_path = resolve_logical_ref(root, overview_ref)
+    if not overview_path.is_file() or sha256sum(overview_path) != overview_hash:
+        return None
+    overview = load_json_object(overview_path, code="STEP04_PROVENANCE_SOURCE_INVALID")
+    if overview.get("init") != init:
+        return None
+
+    from . import pass1_analysis, pass1_support, pass1_validation, pass1_workflow
+    from .pass1_runtime import configure
+
+    configure(analysis=pass1_analysis, validation=pass1_validation, workflow=pass1_workflow, support=pass1_support)
+    series = pass1_validation._operational_precipitation_series(overview)
+    if not any(
+        isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
+        for row in series for _hour, value in zip(row.get("forecast_hours") or [], row.get("max") or [])
+    ):
+        return None
+    audit = pass1_validation.build_system_direct_precipitation_coverage_audit(
+        result, overview_data=overview, attachment_manifest=request, support_catalog=support_catalog,
+    )
+    for signal in audit["signals"]:
+        signal["valid_time_utc"] = valid_time_utc(init, signal["forecast_hour"])
+    return audit
+
+
 def build_step04_analysis_provenance(
     *,
     root: Path,
@@ -341,6 +390,9 @@ def build_step04_analysis_provenance(
             "candidate_plan_input_fingerprints_sha256": _sha256_json(stages["candidate_plan"]["input_fingerprints"]),
         },
     }
+    operational_audit = operational_direct_signal_audit(root, request, result)
+    if operational_audit is not None:
+        document["operational_direct_signal_audit"] = operational_audit
     validate_schema(root, PROVENANCE_SCHEMA_NAME, document, code="STEP04_PROVENANCE_SCHEMA_INVALID")
     return document
 

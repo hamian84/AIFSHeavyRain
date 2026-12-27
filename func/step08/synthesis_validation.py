@@ -75,31 +75,22 @@ def _step08_motion_narrative_errors(value: dict[str, Any], checks: dict[str, dic
     if isinstance(brief, dict) and isinstance(brief.get("key_signal"), str):
         fields.append(("operational_brief.key_signal", brief["key_signal"]))
 
-    strong_pattern = re.compile(r"(?:이동하며|이동한다|이동합니다|이동하였다|이동했다|강수\s*이동)")
-    definite_motion_pattern = re.compile(r"이동(?:하며|한다|합니다|하였다|했다)")
-    qualifier_pattern = re.compile(r"(?:다수\s*판독|이동\s*신호|이동하는\s*양상|재배치|확대|불확실|가능성|단정하기\s*어렵)")
-    # An explicit *lack* of verified movement is not a movement assertion.
-    # Do not accept a sentence that also contains a definite movement verb.
-    uncertainty_pattern = re.compile(
-        r"이동\s*(?:여부|인지).{0,32}"
-        r"(?:불확실|불분명|미확인|확인되지|검증되지|"
-        r"판단(?:하기\s*어렵|할\s*수\s*없)|단정(?:하기\s*어렵|할\s*수\s*없))"
-        r"|이동(?:이|가|은|는|을|를)?\s*"
-        r"(?:(?:확인|검증)되지|(?:단정|확정)(?:하기\s*어렵|할\s*수\s*없))"
+    # Match the rain claim itself. A different subject or a qualifier elsewhere
+    # in the sentence neither establishes nor cancels that claim.
+    rain = r"강수(?:대|계|\s*영역|\s*중심)?"
+    motion = r"(?:이동|동진|서진|남하|북상)"
+    subject = rf"{rain}(?:(?:와|과|\s+및)\s+(?:\S+\s+){{0,2}}\S+)?[이가은는도]"
+    path_words = r"(?:(?:\S+(?:에서|로|까지|게|히)|함께|계속|점차)\s+){0,4}"
+    assertion = re.compile(
+        rf"{subject}\s*{path_words}{motion}(?:합니다|한다|했다|하였다|했습니다|하며|하면서|하고|하지만)\b"
+        rf"|(?P<vote>다수\s*판독에서\s+)?{rain}(?:의)?\s*{motion}(?:이|은)?\s*(?:확인|관측|예상)됩니다\b"
+        rf"|^{rain}\s*{motion}[.!?]?$"
     )
     errors: list[str] = []
     for path, text in fields:
         for sentence in re.split(r"(?<=[.!?])\s+|[\r\n]+", text):
-            sentence = sentence.strip()
-            if not sentence or not strong_pattern.search(sentence):
-                continue
-            if strength == "majority" and qualifier_pattern.search(sentence):
-                continue
-            if (
-                strength == "unverified"
-                and not definite_motion_pattern.search(sentence)
-                and uncertainty_pattern.search(sentence)
-            ):
+            claims = assertion.finditer(sentence.strip())
+            if not any(strength != "majority" or not claim["vote"] for claim in claims):
                 continue
             errors.append(
                 f"{path}: Step07 precipitation motion agreement={strength}; "
@@ -2227,10 +2218,11 @@ def validate_candidate_synthesis(
         )
     if _usable_check_ids(checks):
         sentence_count = _step08_sentence_count(final_assessment)
-        if sentence_count < 2 or sentence_count > 6:
+        # Keep the minimum explanation. Complexity determines the recommended length.
+        if sentence_count < 2:
             raise Pass2PipelineError(
                 "FINAL_ASSESSMENT_INVALID",
-                f"{candidate_id} final_assessment must contain 2-6 prose sentences; actual={sentence_count}.",
+                f"{candidate_id} final_assessment must contain at least 2 prose sentences; actual={sentence_count}.",
             )
     if environment_status == "partial" and re.search(
         r"(?:강수\s*발달\s*)?환경(?:이|은|는)?\s*(?:충분히\s*)?(?:지지|뒷받침)(?:됩니다|된다|되었(?:습니다|다)|됨)",

@@ -1,6 +1,7 @@
 """Step step04 analysis responsibility; original function bodies preserved."""
 from __future__ import annotations
 from . import pass1_context as _step_context
+from func.shared.ai_provider import AntigravityTerminalError
 from func.shared.synoptic_policy import synoptic_context_hours
 AIFS_NATIVE_SPATIAL_INTERVAL_DEGREES = getattr(_step_context, 'AIFS_NATIVE_SPATIAL_INTERVAL_DEGREES')
 CANDIDATE_DISCOVERY_RECONCILIATION_ASSET_LIMIT = getattr(_step_context, 'CANDIDATE_DISCOVERY_RECONCILIATION_ASSET_LIMIT')
@@ -176,6 +177,8 @@ class Pass1ProviderClient:
                 image_detail=self.image_detail,
                 reasoning_effort=reasoning_effort,
             )
+        except AntigravityTerminalError:
+            raise
         except SharedProviderIncompleteError as exc:
             raise ProviderIncompleteError(str(exc), diagnostics=exc.diagnostics) from exc
         except SharedProviderHTTPError as exc:
@@ -278,6 +281,7 @@ def build_batch_messages(
                 ],
                 "rules": [
                     "이미지 payload 순서대로 이미지마다 관찰 항목을 하나씩 반환합니다.",
+                    "QL_PRECIP_6H에서 present와 weak 모두 해당 패널의 예측시간을 significant_forecast_hours에 하나 이상 기록합니다. absent와 다른 제품의 not_applicable은 빈 배열입니다.",
                     "응답 스키마가 요구하는 이미지 기반 분석 필드만 반환합니다.",
                     "식별자와 시간 메타데이터는 시스템이 결정하므로 추가하지 않습니다.",
                     "사람이 읽는 모든 관찰·설명 문장은 한국어로 작성합니다.",

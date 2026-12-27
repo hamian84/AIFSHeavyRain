@@ -1,6 +1,21 @@
 # 변경 이력 (CHANGELOG)
 
-문서 최종 갱신일은 **2026-11-26(KST)**이다. 이전 문서의 Git 커밋·날짜 설명은 당시 기준 기록으로 보존. 2026-11-15 확인된 GitHub `main` 기준은 [`8afd3c3`](https://github.com/hamian84/AIFSHeavyRain/commit/8afd3c329d4fa1358adeb9e6d2035bb371e8732e)이다. 2026-11-13까지의 이전 문서 기준은 [`15b0e07`](https://github.com/hamian84/AIFSHeavyRain/commit/15b0e076f897a77cdd7f5fd6d6ea8ee966997b60)이다. 과거 기록: 2026-11-04 작성 당시 기준 `main`: [`d37500b`](https://github.com/hamian84/AIFSHeavyRain/commit/d37500b6ef7cae11028545b52acbb4b1e69a1c6f). 2026-11-06 운영 검토의 공개 기준 커밋은 `ffa5f78`이며 실제 로컬 코드 Diff 확인 전이다. 이 문서는 실제 Git 변경을 우선 기록한다. 최초 Git 등록 이전 개발사는 [날짜별 개발 이력](docs/DEVELOPMENT_HISTORY.md)에 복원 기록으로 분리한다.
+2026-12-27 KST 갱신 · [기준 커밋 d7c838d](https://github.com/hamian84/AIFSHeavyRain/commit/d7c838d88a256c1c166a6329203dbe2ba0b5f16b) · v03·v04 병합 전 검토본
+
+## [Unreleased] — v03·v04 통합 변경 범위
+
+- Step04·07·08에서 Codex CLI와 Antigravity CLI를 선택할 수 있도록 공급자별 실행 및 모델 설정을 연결했다.
+- Step05 강수 영상에 직접강수 판정 대상 운영권역 경계를 점선으로 표시하고 강수 분포와 권역별 통계를 함께 확인할 수 있도록 했다.
+- 예보관 정량 질문에서 ‘최대 6시간 강수량’, ‘6시간 최대 강수량’, ‘6시간 강수량의 최댓값’을 같은 통계량으로 인식한다. 권역 평균과 최대의 구분은 유지한다.
+- 직접강수 감사, 물리량 해석, 시계열과 이력 화면의 세부 변경은 아래 12월 27일 항목에 기록했다. 버전별 중간본이 없는 변경은 통합 범위로 관리한다.
+
+## [Unreleased] — 2026-12-27 운영 분석 방법 독립 검토
+
+- Step04의 실제 운영권역 직접강수 감사를 분석 출처에 저장한다. 분석 이력에서는 광역 강수영상 관찰의 후보 근거 연결과 운영상 필수 직접강수 충족 여부를 구분한다. 기존 이력은 보관한 Step03 지문으로 Step02 원본을 확인할 수 있을 때 운영 집계를 복원한다.
+- Step07·08의 근거 입력에 화살표 방향과 기상학적 풍향, 수렴·발산 부호, 원본 omega와 파생 상승운동 강도의 해석을 제공한다. Step08은 기존 Step05 요청에서 검증된 강수 비교와 같은 변수·권역·통계량의 시계열을 읽는다.
+- `2026122600`의 실제 자료를 이용한 회귀시험과 현재 설정의 AI 검증 결과는 [운영 검증 이력](docs/VALIDATION_HISTORY.md#2026-12-27-2026122600-운영-분석-방법-독립-검토)에 기록했다.
+
+이전 문서의 갱신일은 **2026-11-26(KST)**이다. 이전 문서의 Git 커밋·날짜 설명은 당시 기준 기록으로 보존. 2026-11-15 확인된 GitHub `main` 기준은 [`8afd3c3`](https://github.com/hamian84/AIFSHeavyRain/commit/8afd3c329d4fa1358adeb9e6d2035bb371e8732e)이다. 2026-11-13까지의 이전 문서 기준은 [`15b0e07`](https://github.com/hamian84/AIFSHeavyRain/commit/15b0e076f897a77cdd7f5fd6d6ea8ee966997b60)이다. 과거 기록: 2026-11-04 작성 당시 기준 `main`: [`d37500b`](https://github.com/hamian84/AIFSHeavyRain/commit/d37500b6ef7cae11028545b52acbb4b1e69a1c6f). 2026-11-06 운영 검토의 공개 기준 커밋은 `ffa5f78`이며 실제 로컬 코드 Diff 확인 전이다. 이 문서는 실제 Git 변경을 우선 기록한다. 최초 Git 등록 이전 개발사는 [날짜별 개발 이력](docs/DEVELOPMENT_HISTORY.md)에 복원 기록으로 분리한다.
 
 ## [Unreleased] — 2026-11-26 Step04 예측시간 및 정량·정성 검증 계약 개선
 

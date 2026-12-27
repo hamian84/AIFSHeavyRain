@@ -241,6 +241,19 @@
               "null"
             ]
           },
+          "native_patch": {
+            "type": "object",
+            "required": ["init_utc", "forecast_hour", "valid_time_utc", "feature", "unit", "interval_hours", "scope", "operational_mask", "lat0", "lon0", "dlat", "dlon", "selection", "values"],
+            "properties": {
+              "values": {
+                "type": "array", "minItems": 1, "maxItems": 3,
+                "items": {
+                  "type": "array", "minItems": 1, "maxItems": 3,
+                  "items": {"type": ["number", "null"]}
+                }
+              }
+            }
+          },
           "operational_scope_field_value_summary": {
             "type": "object",
             "additionalProperties": true,

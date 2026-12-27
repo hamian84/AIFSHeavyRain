@@ -1,5 +1,6 @@
 """Step step08 workflow responsibility; original function bodies preserved."""
 from __future__ import annotations
+from func.shared.ai_provider import request_model
 from . import synthesis_context as _step_context
 
 # Original func/step08/synthesis.py:190
@@ -336,6 +337,8 @@ def _provenance(
     analysis_region_index: dict[str, Any] | None = None,
     candidate_name_grounding_contract: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
+    # Step09 rebuilds this identity from the stored generation ID and both efforts.
+    config = dict(config, model=request_model(config["provider"], config["model"], config["reasoning_effort"]))
     check_fingerprints = [
         {"check_id": check_id, "input_fingerprint": str(checks[check_id]["input_fingerprint"])}
         for check_id in sorted(checks)
