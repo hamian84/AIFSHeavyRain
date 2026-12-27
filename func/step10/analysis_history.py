@@ -25,7 +25,9 @@ from func.shared.pipeline_common import now_utc, sha256sum, write_json
 from func.shared.runtime_paths import logical_ref, resolve_logical_ref, runtime_path
 from func.step10.forecaster_product import step10_output_dir, validate_published_product
 from func.step07.checks_api import MINORITY_REPORT_SCHEMA, step07_minority_report_path
-from func.step04.analysis_provenance import PROVENANCE_FILENAME, PROVENANCE_SCHEMA_NAME
+from func.step04.analysis_provenance import (
+    PROVENANCE_FILENAME, PROVENANCE_SCHEMA_NAME, operational_direct_signal_audit,
+)
 
 
 HISTORY_SCHEMA_NAME = "analysis_history_snapshot.schema.json"
@@ -635,6 +637,31 @@ def _mandatory_direct_comparison(before: dict[str, Any] | None, after: dict[str,
     }
 
 
+def _operational_direct_summary(
+    root: Path, provenance: dict[str, Any] | None, sources: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    audit = (provenance or {}).get("operational_direct_signal_audit")
+    availability = "archived"
+    if not isinstance(audit, dict):
+        audit = operational_direct_signal_audit(
+            root, sources["step03_pass1_request"], sources["step04_pass1_result"],
+        )
+        availability = "reconstructed"
+    if audit is None:
+        return {"availability": "source_unavailable"}
+    required = [signal for signal in audit["signals"] if signal["candidate_generation_required"]]
+    return {
+        "availability": availability,
+        "candidate_reference_threshold_6h_mm": audit["candidate_reference_threshold_6h_mm"],
+        "minimum_direct_signal_6h_mm": audit["minimum_direct_signal_6h_mm"],
+        "required_count": len(required),
+        "covered_count": sum(signal["coverage_status"] == "covered" for signal in required),
+        "missing_count": audit["required_uncovered_count"],
+        "advisory_uncovered_count": audit["advisory_uncovered_count"],
+        "signals": audit["signals"],
+    }
+
+
 def _schema_version_map(snapshot: dict[str, Any]) -> dict[str, Any]:
     # Comparability concerns the analysis pipeline, not Step10 presentation schema.
     return {
@@ -825,6 +852,10 @@ def compare_history_snapshots(root: Path, init: str, *, before_id: str | None = 
         "mandatory_direct_signal": _mandatory_direct_comparison(
             before_step04_provenance, after_step04_provenance
         ),
+        "operational_direct_signal": {
+            "before": _operational_direct_summary(root, before_step04_provenance, before_sources),
+            "after": _operational_direct_summary(root, after_step04_provenance, after_sources),
+        },
         "step04": {
             "before": _candidate_summary(before_sources["step04_pass1_result"]),
             "after": _candidate_summary(after_sources["step04_pass1_result"]),
@@ -991,6 +1022,41 @@ def _history_display_kst(value: Any) -> str:
     return parsed.astimezone(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M KST")
 
 
+def _unlinked_precipitation_observations(visual: dict[str, Any], operational: dict[str, Any]) -> str:
+    rows = []
+    for anchor in visual.get("anchors", []):
+        if anchor["covered"]:
+            continue
+        hour = anchor["forecast_hour"]
+        signals = [signal for signal in operational.get("signals", []) if signal["forecast_hour"] == hour]
+        maximum = max((signal["maximum_6h_mm"] for signal in signals), default=None)
+        if not anchor["source_valid"]:
+            status = "영상 출처 확인 불가"
+        elif operational.get("availability") not in {"archived", "reconstructed"}:
+            status = "운영 정량자료 확인 불가"
+        elif any(signal["candidate_generation_required"] and signal["coverage_status"] == "uncovered" for signal in signals):
+            status = "동일 시각 필수 신호 미충족"
+        elif any(signal["candidate_generation_required"] for signal in signals):
+            status = "동일 시각 필수 신호 후보 연결"
+        elif maximum is None:
+            status = "운영 정량 감사에 기록된 신호 없음"
+        else:
+            status = "후보 생성 기준 미만"
+        maximum_text = f"{maximum:.2f}" if maximum is not None else "-"
+        rows.append(
+            f'<tr><td>F{hour:03d}</td><td>{escape(anchor["asset_id"])}</td>'
+            f'<td>{maximum_text}</td><td>{status}</td></tr>'
+        )
+    if not rows:
+        return ""
+    return (
+        '<details><summary>후보 근거 미연결 관찰</summary>'
+        '<div class="history-table-wrap"><table class="history-table"><thead><tr>'
+        '<th>예측시간</th><th>광역 영상</th><th>동일 시각 운영권역 최대 (mm/6h)</th><th>확인 결과</th>'
+        f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div></details>'
+    )
+
+
 def _render_history_section(report: dict[str, Any], wiki_explanation: dict[str, Any] | None = None) -> str:
     comp = report["comparability"]
     status = str(comp.get("status"))
@@ -1002,13 +1068,37 @@ def _render_history_section(report: dict[str, Any], wiki_explanation: dict[str, 
     mandatory = report.get("mandatory_direct_signal") if isinstance(report.get("mandatory_direct_signal"), dict) else {}
     mandatory_before = mandatory.get("before") if isinstance(mandatory.get("before"), dict) else {}
     mandatory_after = mandatory.get("after") if isinstance(mandatory.get("after"), dict) else {}
+    operational = report.get("operational_direct_signal", {})
     mandatory_section = ""
     if mandatory.get("availability") in {"available", "partial"}:
+        before_unlinked = _unlinked_precipitation_observations(mandatory_before, operational.get("before", {}))
+        after_unlinked = _unlinked_precipitation_observations(mandatory_after, operational.get("after", {}))
         mandatory_section = f"""
-<div class="history-subsection"><h3>필수 직접강수 신호</h3><div class="history-grid">
-<div class="history-card"><h4>이전</h4>{_history_metric('Availability', mandatory_before.get('availability'))}{_history_metric('Required anchors', mandatory_before.get('required_anchor_count'))}{_history_metric('Covered', mandatory_before.get('covered_anchor_count'))}{_history_metric('Missing', mandatory_before.get('missing_anchor_count'))}</div>
-<div class="history-card"><h4>현재</h4>{_history_metric('Availability', mandatory_after.get('availability'))}{_history_metric('Required anchors', mandatory_after.get('required_anchor_count'))}{_history_metric('Covered', mandatory_after.get('covered_anchor_count'))}{_history_metric('Missing', mandatory_after.get('missing_anchor_count'))}</div>
+<div class="history-subsection"><h3>광역 강수영상 관찰과 후보 근거 연결</h3><div class="history-grid">
+<div class="history-card"><h4>이전</h4>{_history_metric('관찰 시각', mandatory_before.get('required_anchor_count'))}{_history_metric('후보 근거 연결', mandatory_before.get('covered_anchor_count'))}{_history_metric('후보 근거 미연결', mandatory_before.get('missing_anchor_count'))}{before_unlinked}</div>
+<div class="history-card"><h4>현재</h4>{_history_metric('관찰 시각', mandatory_after.get('required_anchor_count'))}{_history_metric('후보 근거 연결', mandatory_after.get('covered_anchor_count'))}{_history_metric('후보 근거 미연결', mandatory_after.get('missing_anchor_count'))}{after_unlinked}</div>
 </div></div>"""
+    if operational:
+        cards = []
+        for key, label in (("before", "이전"), ("after", "현재")):
+            row = operational[key]
+            metrics = "".join(_history_metric(title, row.get(field)) for title, field in (
+                ("후보 기준 (mm/6h)", "candidate_reference_threshold_6h_mm"),
+                ("필수 권역·시각 신호", "required_count"),
+                ("후보 연결", "covered_count"),
+                ("필수 미충족", "missing_count"),
+                ("후보 기준 미만·미연결", "advisory_uncovered_count"),
+            ))
+            status_label = {
+                "archived": "분석 당시 저장",
+                "reconstructed": "원자료로 재집계",
+                "source_unavailable": "원자료 확인 불가",
+            }[row["availability"]]
+            cards.append(f'<div class="history-card"><h4>{label}</h4>{_history_metric("자료 상태", status_label)}{metrics}</div>')
+        mandatory_section += (
+            '<div class="history-subsection"><h3>운영 직접강수 기준 충족</h3>'
+            f'<div class="history-grid">{"".join(cards)}</div></div>'
+        )
     s7b, s7a = report["step07"]["before"], report["step07"]["after"]
     s8b, s8a = report["step08"]["before"], report["step08"]["after"]
     s9b, s9a = report["step09"]["before"], report["step09"]["after"]

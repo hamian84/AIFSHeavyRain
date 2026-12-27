@@ -140,7 +140,17 @@ SIGNED_FEATURE_SEMANTICS: dict[str, dict[str, str]] = {
 
 
 def quantitative_feature_semantics(feature_id: str) -> dict[str, str] | None:
-    """Return deterministic sign semantics for features whose sign has physical meaning."""
+    """Describe the observed quantity and any transformation before interpretation."""
+    if feature_id in {"omega700_upward", "omega500_upward"}:
+        return {
+            "quantity": "상승운동 강도",
+            "units": "Pa s-1",
+            "transformation": "max(-omega, 0), 격자별 변환 후 영역 통계",
+            "interpretation": (
+                "양수는 상승운동 강도입니다. 0은 이 파생값에 상승 기여가 없음을 뜻하며 중립과 하강을 구분하지 않습니다. "
+                "값이 감소해도 원본 omega에서 하강으로 바뀌었다고 단정할 수 없습니다."
+            ),
+        }
     semantics = SIGNED_FEATURE_SEMANTICS.get(str(feature_id))
     return dict(semantics) if semantics is not None else None
 

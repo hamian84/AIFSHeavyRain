@@ -1,6 +1,20 @@
 # 근거 등록부 및 복원 감사
 
-**작성 기준:** 2026-11-26(KST; Step04 수정 및 운영 웹 검토 근거 추가. 기존 증거는 당시 시점 기준으로 보존)
+2026-12-27 KST 갱신 · [기준 커밋 d7c838d](https://github.com/hamian84/AIFSHeavyRain/commit/d7c838d88a256c1c166a6329203dbe2ba0b5f16b) · v03·v04 병합 전 검토본
+
+## v03·v04 비교 근거
+
+- 공개 기준은 PR #11 병합본이다. 당시 AWS HEAD `14c8281`과 공개 기준의 파일 내용은 같지만 AWS 작업 디렉터리에는 별도 변경이 있었다.
+- 운영 소스는 제공된 `AIFSHR(1).zip`을 기준으로 검토했다. 공급자 선택은 `func/shared/ai_provider.py`, 강수 경계 표시는 `func/step05/renderer.py`, 최대 강수량 표현은 `func/shared/forecaster_quantitative.py`에서 확인할 수 있다.
+- 아래 해시와 AI 실행 결과는 기존 검증 기록에서 인용한다. 원본 운영 자료와 로컬 인증 파일은 공개 대상에서 제외한다.
+
+## 2026-12-27 운영 방법 검토 근거
+
+- 대상 이력은 `daou/2026122600/history/`의 `AN_2026122600_20261227T051253Z_BAB329B53230`과 `AN_2026122600_20261227T065834Z_41CF67366FAE`이다. Step03·04·07 및 Step04 출처 파일의 양쪽 SHA-256이 각각 일치한다.
+- 운영 직접강수 근거는 Step03이 지정한 `daio/2026122600/step02/overview_data.json`이며 SHA-256은 `e467e6b71303ddf17aa79c1fe4dc0d44094c1564393ef24d975ec00a5b9df142`이다. F048 풍향은 AIFS 원본 U/V와 `REQ_CAND002_008_QL_MOISTURE_FLUX850_WIND850_F048.png`로 대조했다. 풍향 산식 기준은 [ECMWF의 U/V 풍향 정의](https://confluence.ecmwf.int/pages/viewpage.action?pageId=133263625)다.
+- 14건 추적표와 검증 수준은 [운영 검증 이력](VALIDATION_HISTORY.md#2026-12-27-2026122600-운영-분석-방법-독립-검토)에 있다. 운영 이력 원본과 독립 시험 산출물은 서로 다른 경로에 보관했다.
+
+**이전 작성 기준:** 2026-11-26(KST; Step04 수정 및 운영 웹 검토 근거 추가. 기존 증거는 당시 시점 기준으로 보존)
 **목적:** 이 문서 묶음의 사실이 실제 커밋·수행파일·과거 대화·추정 중 어디에서 나왔는지 구분하여 재검증할 수 있도록 한다.
 
 ## 1. 증거 등급

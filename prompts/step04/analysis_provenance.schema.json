@@ -18,6 +18,35 @@
     "group_summary_count": {"type": "integer", "minimum": 1},
     "group_summaries": {"type": "array", "minItems": 1, "items": {"type": "object", "minProperties": 1}},
     "mandatory_direct_signal_audit": {"$ref": "#/$defs/mandatory_direct_signal_audit"},
+    "operational_direct_signal_audit": {
+      "type": "object",
+      "required": ["contract_version", "source", "minimum_direct_signal_6h_mm",
+        "candidate_reference_threshold_6h_mm", "required_uncovered_count", "advisory_uncovered_count", "signals"],
+      "properties": {
+        "contract_version": {"type": "string"},
+        "source": {"type": "string"},
+        "minimum_direct_signal_6h_mm": {"type": "number"},
+        "candidate_reference_threshold_6h_mm": {"type": "number"},
+        "required_uncovered_count": {"type": "integer", "minimum": 0},
+        "advisory_uncovered_count": {"type": "integer", "minimum": 0},
+        "signals": {"type": "array", "items": {
+          "type": "object",
+          "required": ["forecast_hour", "valid_time_utc", "region_id", "region_bbox", "maximum_6h_mm",
+            "candidate_generation_required", "coverage_status", "coverage_reason", "covered_candidate_ids"],
+          "properties": {
+            "forecast_hour": {"type": "integer", "minimum": 0},
+            "valid_time_utc": {"type": "string"},
+            "region_id": {"type": "string"},
+            "region_bbox": {"type": ["object", "null"]},
+            "maximum_6h_mm": {"type": "number", "minimum": 0},
+            "candidate_generation_required": {"type": "boolean"},
+            "coverage_status": {"enum": ["covered", "uncovered"]},
+            "coverage_reason": {"type": "string"},
+            "covered_candidate_ids": {"type": "array", "items": {"type": "string"}}
+          }
+        }}
+      }
+    },
     "stage_provenance": {"$ref": "#/$defs/stage_provenance"},
     "fingerprints": {"$ref": "#/$defs/fingerprints"}
   },

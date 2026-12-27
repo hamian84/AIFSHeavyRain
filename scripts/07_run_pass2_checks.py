@@ -10,7 +10,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from func.shared.ai_provider import IMAGE_DETAILS, build_provider, provider_defaults, resolve_ai_settings  # noqa: E402
+from func.shared.ai_provider import (  # noqa: E402
+    IMAGE_DETAILS, SUPPORTED_PROVIDERS, AntigravityTerminalError,
+    build_provider, provider_defaults, request_model, resolve_ai_settings,
+)
 from func.shared.env_loader import load_project_env  # noqa: E402
 from func.shared.pipeline_common import setup_pipeline_logging, update_run_status  # noqa: E402
 from func.shared.runtime_paths import configured_project_root  # noqa: E402
@@ -39,7 +42,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--candidate-id")
     parser.add_argument("--dry-run", action="store_true", help="Resolve evidence/fingerprints without API calls or output writes.")
     parser.add_argument("--overwrite", action="store_true", help="Discard reusable active check results and remove stale checks.")
-    parser.add_argument("--provider", choices=["openai", "codex_cli", "openai_compatible"], default=None)
+    parser.add_argument("--provider", choices=sorted(SUPPORTED_PROVIDERS), default=None)
     parser.add_argument("--model", default=None)
     parser.add_argument("--image-detail", choices=sorted(IMAGE_DETAILS), default=None)
     parser.add_argument("--reasoning-effort-pass2", choices=["none", "minimal", "low", "medium", "high", "xhigh", "max"], default=None)
@@ -57,7 +60,7 @@ def _config(args: argparse.Namespace) -> dict[str, str]:
     env_load = load_project_env(ROOT, env_file=args.env_file, enabled=not args.no_env_file)
     if args.model is not None:
         raise ValueError(
-            "Step07 model selection is env-file-only; edit AIFS_MODEL_STEP07 in envi/api_keys.env and do not pass --model"
+            "Step07 model selection is env-file-only; edit the selected provider's MODEL_STEP07 (CODEX_, AGY_ or AIFS_) in envi/api_keys.env and do not pass --model"
         )
     settings = resolve_ai_settings(
         cli_provider=args.provider, cli_model=None, cli_image_detail=args.image_detail,
@@ -68,10 +71,11 @@ def _config(args: argparse.Namespace) -> dict[str, str]:
     if settings.model.source != "env_file":
         raise ValueError(
             "Step07 model must come from envi/api_keys.env only; "
-            f"resolved source={settings.model.source!r}. Configure AIFS_MODEL_STEP07 in the project env file and remove process-environment model overrides."
+            f"resolved source={settings.model.source!r}. Configure the selected provider's MODEL_STEP07 (CODEX_, AGY_ or AIFS_) in the project env file and remove process-environment model overrides."
         )
     return {
-        "provider": settings.provider.value, "model": settings.model.value,
+        "provider": settings.provider.value,
+        "model": request_model(settings.provider.value, settings.model.value, settings.reasoning_efforts["pass2_check"].value),
         "image_detail": settings.image_detail.value, "reasoning_effort": settings.reasoning_efforts["pass2_check"].value,
     }
 
@@ -302,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
             f"2/3:{agreement_counts['majority']} unresolved:{agreement_counts['unresolved']}"
         )
         return 0
-    except (Pass2PipelineError, OSError, ValueError) as exc:
+    except (Pass2PipelineError, AntigravityTerminalError, OSError, ValueError) as exc:
         code = exc.code if isinstance(exc, Pass2PipelineError) else "STEP07_FAILED"
         if not args.dry_run and args.candidate_id is None:
             update_run_status(root=ROOT, init=args.init, step="step07", status="failed")

@@ -1553,6 +1553,7 @@ def _image_artifact(root: Path, product: str, rendered: dict[str, Any], fallback
         "max": summary.get("maximum"),
     }
     for key in (
+        "native_patch",
         "operational_scope_field_value_summary",
         "operational_scope_region_summaries",
         "precipitation_object_policy",

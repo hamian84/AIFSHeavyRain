@@ -68,6 +68,9 @@
 
 이미지 앞의 metadata를 우선 사용하십시오. filename/OCR만으로 metadata를 추론하지 마십시오.
 
+선택적으로 제공되는 image_metadata.native_patch는 음영 변수의 원래 격자(파생량 포함)에서 고른 국지 창입니다. values의 행은 lat0부터 dlat씩, 열은 lon0부터 dlon씩 진행하며 null은 결측 또는 마스크 밖입니다. interval_hours=6은 해당 시각까지 직전 6시간, 0은 순간값입니다. 수렴은 양수, 기압연직속도 상승은 음수입니다. 창 중앙이 극값이라고 가정하지 마십시오.
+변수별 극값 주변 경도와 인접 격자를 지도와 대조하고 실제 좌표와 시각이 맞을 때만 중첩으로 보십시오. requested_domain은 주변을 포함할 수 있고 candidate_intersection은 후보 사각형과의 교집합입니다. 창을 권역 전체나 육지 대표값으로 간주하지 마십시오. 공간 판독 보조용이며 별도 정량 selector가 아닙니다. 정확한 수치·순위·관계 주장은 기존 정량 근거 계약만 따르십시오.
+
 Check의 `evidence_status`가 `partial`이면 제공된 자료만 판독하고, 누락된 `request_id` 또는 `missing_signal_components`가 해석의 한계임을 uncertainty에 명시하십시오. 필요한 기상요소가 빠진 상태에서는 전체 `expected_signal`을 `observed`, `not_observed`, `opposite_observed`로 확정하지 말고 `partially_observed` 또는 `uncertain`으로 제한하십시오. `none`은 Python이 처리하므로 판독 대상으로 제공되지 않습니다.
 
 - time-height는 후보영역 평균이며, x축은 forecast time, y축은 pressure입니다. raw signed omega에서 음수는 상승, 양수는 하강입니다. reference-axis signed wind는 정의된 A→B 기준축 성분입니다.

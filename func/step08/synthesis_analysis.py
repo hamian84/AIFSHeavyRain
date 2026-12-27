@@ -1,6 +1,10 @@
 """Step step08 analysis responsibility; original function bodies preserved."""
 from __future__ import annotations
+from decimal import Decimal
+from math import isfinite
 from . import synthesis_context as _step_context
+from func.shared.diagnostic_contracts import physical_evidence_semantics
+from func.shared.quantitative_consistency import quantitative_feature_semantics
 from func.shared.synoptic_policy import EXPLANATION_ONLY_DIAGNOSTICS
 
 # Original func/step08/synthesis.py:1020
@@ -24,6 +28,13 @@ def _public_check_assessment(result: dict[str, Any]) -> dict[str, Any]:
             if isinstance(value, (int, float)) and not isinstance(value, bool) and feature_id:
                 claim["display_value"] = format_quantitative_display_value(feature_id, float(value))
                 claim.pop("resolved_value", None)
+    majority = public.get("majority_aggregation")
+    if isinstance(majority, dict):
+        for region in majority["regions"]:
+            for point in region["values"]:
+                point["display_value"] = format_quantitative_display_value(
+                    majority["feature_id"], point.pop("resolved_value"),
+                )
     # Raw arithmetic relations remain stored in Step07 and are validated there.
     # Step08 receives only the display-precision relation index separately.
     public["quantitative_relations"] = []
@@ -209,6 +220,115 @@ def _deterministic_insufficient(root: Path, group: dict[str, Any], checks: dict[
     }
 
 # Original func/step08/synthesis.py:1764
+def _precipitation_series_context(
+    group: dict[str, Any], verified_relations: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Extend a verified comparison along its original Step05 request and scope."""
+    entries = {
+        entry["request"]["request_id"]: entry
+        for entry in group["analysis_data_requests"]
+        if entry["step05"].get("status") == "success"
+        and entry["request"].get("data_type") == "quantitative_excerpt"
+    }
+    series_by_scope = {}
+    for ref, relation in verified_relations.items():
+        points = relation["points"]
+        if len(points) < 2 or not all(
+            point["physical_diagnostic"] == "tp_6h_increment_mm" and point["units"] == "mm"
+            for point in points
+        ):
+            continue
+        scopes = {(p["request_id"], p["region_id"], p["statistic"]) for p in points}
+        if len(scopes) != 1:
+            continue
+        request_id, region_id, statistic = scopes.pop()
+        if request_id not in entries or not region_id or statistic not in {"max", "mean"}:
+            continue
+        scope = (request_id, region_id, statistic)
+        if scope in series_by_scope:
+            series_by_scope[scope]["seed_relation_refs"].append(ref)
+            continue
+        entry = entries[request_id]
+        request = entry["request"]
+        result = entry["step05"].get("result") or {}
+        feature = (result.get("features") or {}).get("tp_6h_increment_mm") or {}
+        if feature.get("units") != "mm":
+            continue
+        hours = sorted(hour for hour in set(request["forecast_hours"]) if hour >= 6)
+        by_hour = {row["forecast_hour"]: row for row in feature.get("per_forecast_hour", [])}
+        samples = []
+        for hour in hours:
+            regional = next(
+                (row for row in by_hour.get(hour, {}).get("regional_statistics", []) if row["region_id"] == region_id),
+                {},
+            )
+            stats = regional.get("statistics") or {}
+            value = stats.get(statistic)
+            sample = {"forecast_hour": hour, "display_value": None}
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value):
+                display = format_quantitative_display_value("tp_6h_increment_mm", value)
+                sample["display_value"] = display
+                if value > 0 and Decimal(display) == 0:
+                    sample["positive_below_display_precision"] = True
+                location = stats.get("max_location")
+                if statistic == "max" and isinstance(location, dict) and {"latitude", "longitude"} <= location.keys():
+                    sample["max_location"] = {axis: location[axis] for axis in ("latitude", "longitude")}
+            samples.append(sample)
+        measured = {
+            sample["forecast_hour"]: Decimal(sample["display_value"])
+            for sample in samples if sample["display_value"] is not None
+        }
+        if len(measured) < 2:
+            continue
+        minimum, maximum = min(measured.values()), max(measured.values())
+        series_by_scope[scope] = {
+            "request_id": request_id,
+            "seed_relation_refs": [ref],
+            "feature_id": "tp_6h_increment_mm",
+            "units": "mm",
+            "accumulation_hours": 6,
+            "statistic": statistic,
+            "spatial_scope": "candidate_operational_region_intersection",
+            "region_id": region_id,
+            "region_name": points[0]["region_name"],
+            "candidate_domain": result.get("selected_domain"),
+            "samples": samples,
+            "adjacent_differences": [
+                {"from_hour": start, "to_hour": start + 6, "display_delta": str(measured[start + 6] - value)}
+                for start, value in measured.items() if start + 6 in measured
+            ],
+            "sample_minimum_hours": [h for h, value in measured.items() if value == minimum],
+            "sample_maximum_hours": [h for h, value in measured.items() if value == maximum],
+        }
+    return list(series_by_scope.values())
+
+
+def _physical_synthesis_context(
+    checks: dict[str, dict[str, Any]], verified_relations: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    identifiers = {
+        ref["physical_diagnostic"]
+        for check_id in _usable_check_ids(checks)
+        for section in ("findings", "contradictory_findings")
+        for row in checks[check_id].get(section, [])
+        for ref in row.get("evidence_refs", [])
+        if ref.get("physical_diagnostic")
+    }
+    feature_ids = {
+        point["physical_diagnostic"]
+        for relation in verified_relations.values()
+        for point in relation["points"] if point["physical_diagnostic"]
+    }
+    return {
+        "interpretation": physical_evidence_semantics(identifiers | feature_ids),
+        "quantitative_features": {
+            feature_id: semantics
+            for feature_id in sorted(feature_ids)
+            if (semantics := quantitative_feature_semantics(feature_id)) is not None
+        },
+    }
+
+
 def _messages(
     root: Path,
     group: dict[str, Any],
@@ -229,6 +349,8 @@ def _messages(
         "forecaster_questions": _question_rows(str(group["candidate_id"]), plan),
         "check_assessments": [_public_check_assessment(checks[check_id]) for check_id in sorted(checks)],
         "verified_quantitative_relations": [verified_relations[key] for key in sorted(verified_relations)],
+        "precipitation_series_context": _precipitation_series_context(group, verified_relations),
+        "physical_evidence_semantics": _physical_synthesis_context(checks, verified_relations),
         "required_forecaster_quantitative_facts": requirements_for_questions(
             _question_rows(str(group["candidate_id"]), plan), verified_relations,
         ),
@@ -516,7 +638,6 @@ def _regenerate_step08_semantic_unit(
             "이미 검증된 signal_assessment와 operational_guidance는 변경하지 마십시오. "
             "기존의 강수·환경 판독 상태, 예보시간, 기상량의 관측가능성, 구조화 위치 합의, "
             "유효 Check와 기존 운영판단을 그대로 준수하며 종합판단 및 운영요약의 문장만 독립적으로 다시 생성하십시오. "
-            "final_assessment는 후보 핵심시간의 강수 전개를 중심으로 일반적으로 3~5문장, 검증된 종관근거가 충분하면 5~8문장, "
             "operational_brief의 각 문구는 120자 이내로 작성하십시오. "
             "기존 운영판단의 current_action 및 next_check와 충돌하는 새로운 기상학적 판단을 만들지 마십시오."
         )
@@ -526,8 +647,8 @@ def _regenerate_step08_semantic_unit(
         repair_context["authoritative_forecaster_question_answers"] = response.get("forecaster_question_answers")
         repair_context["constraints"] = (
             "현재 signal_assessment는 이미 검증된 기준 판단입니다. 이를 변경하거나 재해석하지 말고, uncertainties, final_assessment, "
-            "operational_brief, operational_guidance 전체를 같은 기준 판단에 맞춰 함께 다시 작성하십시오. operational_brief는 화면 상단의 짧은 운영요약이며 각 문구를 120자 이내로 유지하십시오. final_assessment는 후보 핵심 시간창의 강수 전개를 중심으로 검증된 종관근거가 있으면 5~8문장까지 허용하는 예보 분석 초안 수준으로 다시 작성하고, "
-            "지지·제한 환경과 최종 해석을 하나의 흐름으로 연결하십시오. current_action은 화면에 표시되지 않는 내부 판단 앵커이므로 final_assessment의 상세내용을 반복하지 마십시오."
+            "operational_brief, operational_guidance 전체를 같은 기준 판단에 맞춰 함께 다시 작성하십시오. operational_brief는 화면 상단의 짧은 운영요약이며 각 문구를 120자 이내로 유지하십시오. "
+            "current_action은 화면에 표시되지 않는 내부 판단 앵커이므로 final_assessment의 상세내용을 반복하지 마십시오."
         )
         signal = response.get("signal_assessment") if isinstance(response.get("signal_assessment"), dict) else {}
         if (
@@ -538,6 +659,12 @@ def _regenerate_step08_semantic_unit(
                 "current_action은 지시형이 아닌 평서문으로, 정확한 용어 '모델 강수'와 '강수 발달 환경'을 모두 포함해 "
                 "확인된 모델 강수 예측과 제한된 환경 지지를 분리하여 서술해야 합니다."
             )
+    if "final_assessment" in canonical["properties"]:
+        repair_context["final_assessment_instruction"] = (
+            "최초 생성과 같은 종합판단 작성 계약과 권장 분량을 따르십시오. 원래 Step07 판독에서 "
+            "핵심시간의 모델 강수와 독립적인 환경 근거를 다시 대조하고, 관련 종관 근거가 있으면 "
+            "그 변화가 강수 전망과 부합하거나 어긋나는 이유와 판단의 한계를 함께 설명하십시오."
+        )
     messages = [
         *base_messages,
         {"role": "user", "content": json.dumps(repair_context, ensure_ascii=False)},

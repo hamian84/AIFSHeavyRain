@@ -475,6 +475,51 @@ def _field_value_summary(field: Any, domain: MapDomain, *, product_id: str, styl
     return summary
 
 
+def _native_patch(field: Any, domain: MapDomain, feature: str, init: str, hour: int,
+                  roi: dict[str, Any] | None, masked: bool) -> dict[str, Any] | None:
+    """Sample the shaded field on its own grid, independently of other products."""
+    import numpy as np
+
+    units = {
+        "tp_6h_increment_mm": "mm",
+        "tcw_kg_m2": "kg m-2",
+        "moisture_flux850": "g kg-1 m s-1",
+        "convergence925_1e5_s": "1e-5 s-1 (+ convergence)",
+        "w@700": "Pa s-1 (- ascent)",
+    }
+    rain = feature == "tp_6h_increment_mm"
+    if feature not in units or (rain and hour < 6):
+        return None
+    lat, lon = lat_lon_names(field)
+    axes = [np.asarray(field[name].values, dtype=float) for name in (lat, lon)]
+    if any(a.ndim != 1 or a.size < 2 or not np.isfinite(a).all() or
+           a[1] == a[0] or not np.allclose(np.diff(a), a[1] - a[0], rtol=0, atol=1e-8)
+           for a in axes):
+        return None
+    area = subset_to_domain(field, domain)
+    if roi:
+        area = subset_to_domain(area, _domain_from_request(roi))
+    values = np.asarray(area.transpose(lat, lon).values, dtype=float)
+    valid = np.isfinite(values)
+    if not valid.any():
+        return None
+    ascent = feature == "w@700"
+    score = np.where(valid, -values if ascent else values, -np.inf)
+    peak = np.unravel_index(score.argmax(), values.shape)
+    # Keep edge maxima without extending the window outside the selected area.
+    i, j = (max(0, min(p - 1, n - 3)) for p, n in zip(peak, values.shape))
+    patch = values[i:i + 3, j:j + 3]
+    return {
+        "init_utc": init, "forecast_hour": hour, "valid_time_utc": _valid_time(init, hour).isoformat(),
+        "feature": feature, "unit": units[feature], "interval_hours": 6 if rain else 0,
+        "scope": "candidate_intersection" if roi else "requested_domain", "operational_mask": masked,
+        "lat0": float(area[lat].values[i]), "lon0": float(area[lon].values[j]),
+        "dlat": float(axes[0][1] - axes[0][0]), "dlon": float(axes[1][1] - axes[1][0]),
+        "selection": "min" if ascent else "max",
+        "values": [[float(x) if np.isfinite(x) else None for x in row] for row in patch],
+    }
+
+
 def _subset_vector_values(u_field: Any, v_field: Any, domain: MapDomain) -> tuple[Any, Any]:
     """Return the unmodified requested-domain U/V values used for vector sampling."""
     try:
@@ -1479,10 +1524,13 @@ def render_spatial_field_png(
             fontsize=float(title_cfg.get("main_fontsize", 13)),
             fontweight=str(title_cfg.get("main_weight", "normal")),
         )
+        lead = f"F{forecast_hour:03d}"
+        if product_id == "QL_PRECIP_6H" and forecast_hour >= 6:
+            lead = f"F{forecast_hour - 6:03d}–{lead} 누적"
         info_artist = fig.text(
             float(title_cfg.get("x", 0.085)),
             float(title_cfg.get("info_y", 0.928)),
-            f"초기시각 {_format_kst_datetime(_valid_time(init, 0))} | 유효시각 {_format_kst_datetime(valid_time)}",
+            f"초기시각 {_format_kst_datetime(_valid_time(init, 0))} | 유효시각 {_format_kst_datetime(valid_time)} ({lead})",
             ha="left",
             va="top",
             fontsize=float(title_cfg.get("info_fontsize", 10.5)),
@@ -1555,6 +1603,11 @@ def render_spatial_field_png(
         },
         "rendered_extent": rendered_extent,
         "field_value_summary": field_summary,
+        "native_patch": _native_patch(
+            scoped_for_decision if operational_scope_mask_array is not None else field,
+            domain, feature_id, init, forecast_hour, candidate_roi_annotation,
+            operational_scope_mask_array is not None,
+        ),
         "operational_scope_mask": operational_scope_mask,
         "operational_scope_boundary": operational_scope_boundary,
         "operational_scope_field_value_summary": operational_scope_field_value_summary,

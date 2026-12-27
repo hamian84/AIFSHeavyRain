@@ -31,7 +31,10 @@ configure_step04_roles(
 )
 from func.step04.analysis_provenance import PROVENANCE_FILENAME, write_step04_analysis_provenance
 from func.shared.ai_provider import (
+    CLI_PROVIDERS,
     IMAGE_DETAILS,
+    RESPONSES_SCHEMA_PROVIDERS,
+    SUPPORTED_PROVIDERS,
     ProviderConfigurationError,
     normalized_endpoint_id,
     provider_defaults,
@@ -48,7 +51,7 @@ from func.shared.pipeline_common import (
 )
 
 
-_PROVIDER_OUTPUT_NAMES = frozenset({"codex_cli", "openai", "openai_compatible"})
+_PROVIDER_OUTPUT_NAMES = SUPPORTED_PROVIDERS
 
 
 def _provider_output_dir(root: Path, init: str, provider: str) -> Path:
@@ -120,7 +123,7 @@ def _checkpoint(*, stage: str, result: dict[str, Any], input_fingerprint: str, p
 
 
 def _transport_schema_hashes(root: Path, provider: str) -> dict[str, str] | None:
-    if provider not in {"openai", "codex_cli"}:
+    if provider not in RESPONSES_SCHEMA_PROVIDERS:
         return None
     names = {
         "batch_observation": "ai_pass1_batch_observation.transport.schema.json",
@@ -142,10 +145,10 @@ def _provider_configuration(root: Path, args: argparse.Namespace) -> tuple[str, 
         cli_base_url=args.base_url,
         cli_openai_base_url=args.openai_base_url,
     )
-    api_family = "responses" if args.provider in {"openai", "codex_cli"} else "chat_completions"
+    api_family = "responses" if args.provider in RESPONSES_SCHEMA_PROVIDERS else "chat_completions"
     endpoint_id = (
-        "codex_cli"
-        if args.provider == "codex_cli"
+        args.provider
+        if args.provider in CLI_PROVIDERS
         else normalized_endpoint_id(
             base_url,
             official=args.provider == "openai" and base_url == "https://api.openai.com/v1",
@@ -250,7 +253,7 @@ def _resolve_runtime_settings(root: Path, args: argparse.Namespace) -> tuple[Pro
     )
     if args.model is not None:
         raise ProviderConfigurationError(
-            "Step04 model selection is env-file-only; edit AIFS_MODEL_STEP04 in envi/api_keys.env and do not pass --model"
+            "Step04 model selection is env-file-only; edit the selected provider's MODEL_STEP04 (CODEX_, AGY_ or AIFS_) in envi/api_keys.env and do not pass --model"
         )
     settings = resolve_ai_settings(
         cli_provider=args.provider,
@@ -280,7 +283,7 @@ def _resolve_runtime_settings(root: Path, args: argparse.Namespace) -> tuple[Pro
     if settings.model.source != "env_file":
         raise ProviderConfigurationError(
             "Step04 model must come from envi/api_keys.env only; "
-            f"resolved source={settings.model.source!r}. Configure AIFS_MODEL_STEP04 in the project env file and remove process-environment model overrides."
+            f"resolved source={settings.model.source!r}. Configure the selected provider's MODEL_STEP04 (CODEX_, AGY_ or AIFS_) in the project env file and remove process-environment model overrides."
         )
     return env_load, settings
 
@@ -296,6 +299,9 @@ def _checkpoint_provider_configuration_matches(
     expected_model: str,
     stage: str,
 ) -> bool:
+    if checkpoint.get("model") != expected_model:
+        logging.info("step04 checkpoint invalidated: model mismatch stage=%s", stage)
+        return False
     if _stage_provider_configuration_matches(
         checkpoint.get("provider_configuration"),
         expected_configuration,
@@ -454,6 +460,7 @@ def _observation_checkpoint_matches(
     result = checkpoint.get("result")
     basic_match = (
         checkpoint.get("stage") == "observation"
+        and (model is None or checkpoint.get("model") == model)
         and checkpoint.get("status") == "completed"
         and checkpoint.get("completed") is True
         and checkpoint.get("prompt_sha256") == prompts["batch_observation"]
@@ -1331,7 +1338,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="재사용 가능한 checkpoint로 Step04 Pass1 분석을 실행합니다.")
     parser.add_argument("--init", required=True)
     parser.add_argument("--root", default=str(configured_project_root(PROJECT_ROOT)))
-    parser.add_argument("--provider", choices=["openai", "codex_cli", "openai_compatible"], default=None)
+    parser.add_argument("--provider", choices=sorted(SUPPORTED_PROVIDERS), default=None)
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--openai-base-url", default=None, help="Explicit non-default OpenAI Responses API base URL.")
     parser.add_argument("--model", default=None)
@@ -1431,7 +1438,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("재시도 횟수와 대기 시간은 0 이상이어야 합니다.")
         env_load, settings = _resolve_runtime_settings(root, args)
         if args.max_tokens_candidate_plan is None:
-            args.max_tokens_candidate_plan = 8000 if args.provider in {"openai", "codex_cli"} else 32000
+            args.max_tokens_candidate_plan = 8000 if args.provider in RESPONSES_SCHEMA_PROVIDERS else 32000
         if args.provider in {"openai", "codex_cli"}:
             validate_openai_capabilities(
                 model=args.model,

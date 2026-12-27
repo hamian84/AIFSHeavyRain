@@ -1,6 +1,7 @@
 """Step step07 analysis responsibility; original function bodies preserved."""
 from __future__ import annotations
 from . import checks_context as _step_context
+from func.shared.diagnostic_contracts import physical_evidence_semantics
 
 # Original func/step07/checks.py:195
 def _bbox_signature(value: Any) -> tuple[float, float, float, float] | None:
@@ -1069,6 +1070,29 @@ def _insufficient_result(
     }
 
 # Original func/step07/checks.py:3885
+def _physical_input_context(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    identifiers = set()
+    feature_semantics = {}
+    for entry in entries:
+        step05 = entry.get("step05") or {}
+        identifiers.update(
+            image["physical_diagnostic"] for image in step05.get("generated_images", [])
+            if image.get("physical_diagnostic")
+        )
+        for feature_id in ((step05.get("result") or {}).get("features") or {}):
+            semantics = quantitative_feature_semantics(feature_id)
+            if semantics:
+                identifiers.add(feature_id)
+                feature_semantics[feature_id] = semantics
+    output = {}
+    interpretation = physical_evidence_semantics(identifiers)
+    if interpretation:
+        output["physical_evidence_semantics"] = interpretation
+    if feature_semantics:
+        output["quantitative_feature_semantics"] = feature_semantics
+    return output
+
+
 def _bundle_messages(
     root: Path, init: str, group: dict[str, Any], checks: list[dict[str, Any]], entries: list[dict[str, Any]], prompt_text: str,
     grounding_retry_context: dict[str, Any] | None = None,
@@ -1118,20 +1142,12 @@ def _bundle_messages(
         }
         for check in checks
     ]
-    signed_feature_semantics = {}
-    for namespace in allowed_evidence_namespace:
-        for row in namespace.get("allowed_quantitative_selector_namespace", []):
-            feature_id = row.get("feature_id") if isinstance(row, dict) else None
-            if isinstance(feature_id, str) and feature_id not in signed_feature_semantics:
-                semantics = quantitative_feature_semantics(feature_id)
-                if semantics is not None:
-                    signed_feature_semantics[feature_id] = semantics
     bundle_context = {
         "init": init,
         "candidate_id": group["candidate_id"],
         "checks": check_rows,
         "allowed_evidence_namespace": allowed_evidence_namespace,
-        "quantitative_feature_semantics": signed_feature_semantics,
+        **_physical_input_context(entries),
         "instruction": (
             "Evaluate only whether each expected_signal is observed in the supplied Step05 evidence. "
             "expected_signal and decision_relevance are not ground truth. The initial assessment is independent: "
@@ -1211,6 +1227,7 @@ def _bundle_messages(
     parts: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(bundle_context, ensure_ascii=False)},]
     if grounding_retry_context is not None:
         parts.append({"type": "text", "text": json.dumps(grounding_retry_context, ensure_ascii=False)})
+    sent_patches: set[str] = set()
     for entry in entries:
         request = entry["request"]
         step05 = entry["step05"]
@@ -1221,10 +1238,17 @@ def _bundle_messages(
             "step05_status": step05.get("status"), "quantitative_features": (result or {}).get("features") if isinstance(result, dict) else None,
             "allowed_feature_ids": _allowed_quantitative_feature_ids(entry),
         }, ensure_ascii=False)})
+        patches = {item["path"]: item["native_patch"] for item in (result or {}).get("generated_images", [])
+                   if item.get("native_patch")}
         for image in step05.get("generated_images", []):
-            parts.append({"type": "text", "text": json.dumps({
-                "image_metadata": {key: image.get(key) for key in ("request_id", "diagnostic_id", "physical_diagnostic", "forecast_hour", "valid_time_utc", "request_forecast_hours", "request_valid_times_utc", "units", "selected_domain")}
-            }, ensure_ascii=False)})
+            metadata = {key: image.get(key) for key in ("request_id", "diagnostic_id", "physical_diagnostic", "forecast_hour", "valid_time_utc", "request_forecast_hours", "request_valid_times_utc", "units", "selected_domain")}
+            patch = patches.get(image["path"])
+            if patch and patch["forecast_hour"] == image["forecast_hour"] and len(sent_patches) < 10:
+                key = json.dumps(patch, sort_keys=True)
+                if key not in sent_patches:
+                    metadata["native_patch"] = patch
+                    sent_patches.add(key)
+            parts.append({"type": "text", "text": json.dumps({"image_metadata": metadata}, ensure_ascii=False, separators=(",", ":"))})
             parts.append({"type": "image_url", "image_url": image_data_url(resolve_logical_ref(root, image["path"]))})
     return [{"role": "system", "content": prompt_text}, {"role": "user", "content": parts}]
 

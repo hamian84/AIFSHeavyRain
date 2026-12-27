@@ -1,4 +1,4 @@
-"""Provider adapters for Codex CLI, OpenAI Responses, and compatible endpoints.
+"""Provider adapters for Codex CLI, Antigravity CLI, and OpenAI endpoints.
 
 Only this module knows provider-specific HTTP and SDK contracts.  Callers receive a
 sanitized :class:`ProviderResponse`; raw response bodies, authorization headers, and
@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import shutil
@@ -17,6 +18,7 @@ import subprocess
 import tempfile
 import re
 import socket
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -32,8 +34,11 @@ from func.shared.env_loader import ProjectEnvLoad
 OFFICIAL_OPENAI_BASE_URL = "https://api.openai.com/v1"
 RETRYABLE_HTTP_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 IMAGE_DETAILS = frozenset({"auto", "low", "high", "original"})
-SUPPORTED_PROVIDERS = frozenset({"codex_cli", "openai", "openai_compatible"})
+CLI_PROVIDERS = frozenset({"codex_cli", "antigravity_cli"})
+RESPONSES_SCHEMA_PROVIDERS = CLI_PROVIDERS | {"openai"}
+SUPPORTED_PROVIDERS = RESPONSES_SCHEMA_PROVIDERS | {"openai_compatible"}
 REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
+ANTIGRAVITY_EFFORTS = REASONING_EFFORTS - {"minimal"}
 CODEX_DIAGNOSTIC_MAX_BYTES = 1024 * 1024
 
 
@@ -55,6 +60,14 @@ class ProviderIncompleteError(ProviderError):
 
 class ProviderConfigurationError(ProviderError):
     """The requested provider/model combination is not an approved capability."""
+
+
+class AntigravityTerminalError(ProviderError):
+    """An Antigravity failure that must stop both provider and stage retries."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"Antigravity CLI request failed: {reason}")
 
 
 def _redact_codex_diagnostic_text(text: str) -> str:
@@ -262,13 +275,13 @@ def normalized_endpoint_id(base_url: str, *, official: bool = False) -> str:
 
 
 def provider_defaults(provider: str) -> dict[str, str]:
-    if provider == "codex_cli":
+    if provider in CLI_PROVIDERS:
         return {
             "api_key_env": "",
-            "model_env": "AIFS_MODEL_STEP04",
+            "model_env": "AGY_MODEL_STEP04" if provider == "antigravity_cli" else "AIFS_MODEL_STEP04",
             "default_model": "",
             "base_url_env": "",
-            "default_base_url": "codex_cli",
+            "default_base_url": provider,
         }
     if provider == "openai":
         return {
@@ -309,6 +322,49 @@ def _resolve_setting(
     return ResolvedSetting(default, "default")
 
 
+def antigravity_model_effort(model: str) -> str | None:
+    suffix = model.rsplit("-", 1)[-1]
+    return suffix if suffix in ANTIGRAVITY_EFFORTS else None
+
+
+# agy 1.6.4 "models". Only expand families with advertised variants.
+_AGY_LEVELS = ("low", "medium", "high", "xhigh")
+_AGY_FAMILIES = {
+    "gemini-4-neon": _AGY_LEVELS,
+    "gemini-4-hydrogen": _AGY_LEVELS,
+    "gemini-helium": _AGY_LEVELS,
+    "gemini-4-carbon": _AGY_LEVELS[:3],
+    "claude-opus-5-5": _AGY_LEVELS[:3],
+    "claude-sonnet-5-5": _AGY_LEVELS[:3],
+}
+_AGY_FIXED = {"gemini-pro-orchestrator", "gemini-pro-orchestrator-neon"}
+
+
+def request_model(provider: str, model: str, effort: str | None) -> str:
+    """Resolve one request without mutating shared provider or stage settings."""
+    if provider != "antigravity_cli":
+        return model
+    if effort is not None and effort not in ANTIGRAVITY_EFFORTS:
+        raise ProviderConfigurationError(f"unsupported Antigravity CLI effort: {effort!r}")
+    if model in _AGY_FIXED:
+        return model
+    embedded = antigravity_model_effort(model)
+    family = model.rsplit("-", 1)[0] if embedded else model
+    if family not in _AGY_FAMILIES:
+        raise ProviderConfigurationError(f"unsupported Antigravity CLI model: {model!r}")
+    if embedded and effort and embedded != effort:
+        raise ProviderConfigurationError("Antigravity CLI model effort suffix conflicts with configured effort")
+    level = embedded or effort
+    if level not in _AGY_FAMILIES[family]:
+        raise ProviderConfigurationError(f"{family} requires one of {_AGY_FAMILIES[family]}, got {level!r}")
+    return f"{family}-{level}"
+
+
+def antigravity_effort_flag(model: str, effort: str | None) -> str | None:
+    resolved = request_model("antigravity_cli", model, effort)
+    return effort if resolved in _AGY_FIXED else None
+
+
 def resolve_ai_settings(
     *,
     cli_provider: str | None,
@@ -332,6 +388,12 @@ def resolve_ai_settings(
         )
     defaults = provider_defaults(provider.value)
     resolved_model_env_names = model_env_names or (defaults["model_env"],)
+    if provider.value == "antigravity_cli" and model_env_names:
+        resolved_model_env_names = tuple(name.replace("AIFS_MODEL_", "AGY_MODEL_") for name in model_env_names)
+    elif provider.value == "codex_cli":
+        resolved_model_env_names = tuple(
+            name.replace("AIFS_MODEL_", "CODEX_MODEL_") for name in resolved_model_env_names
+        ) + resolved_model_env_names
     model = _resolve_setting(
         cli_value=cli_model,
         env_name=None,
@@ -365,6 +427,11 @@ def resolve_ai_settings(
             env_names = (f"CODEX_REASONING_EFFORT_{stage.upper()}",)
             if stage in {"pass2_check", "pass2_synthesis"}:
                 env_names += ("CODEX_REASONING_EFFORT_PASS2",)
+        elif provider.value == "openai_compatible" and stage == "pass2_synthesis_repair":
+            env_names = ("OPENAI_COMPATIBLE_REASONING_EFFORT_PASS2_SYNTHESIS_REPAIR",)
+        elif provider.value == "antigravity_cli":
+            env_names = (f"AGY_REASONING_EFFORT_{stage.upper()}",)
+            default = antigravity_model_effort(model.value) or default
         resolved = _resolve_setting(
             cli_value=cli_reasoning_efforts.get(stage),
             env_name=None,
@@ -378,12 +445,17 @@ def resolve_ai_settings(
                 f"unsupported reasoning effort {resolved.value!r} for {stage}; allowed values: {allowed}"
             )
         reasoning_efforts[stage] = resolved
+        if provider.value == "antigravity_cli":
+            if model.value in _AGY_FAMILIES and resolved.source == "default":
+                raise ProviderConfigurationError(f"{model.value} requires {env_names[0]} or a CLI effort")
+            request_model(provider.value, model.value, resolved.value)
     return ResolvedAISettings(provider, model, image_detail, reasoning_efforts)
 
 
 def resolve_model(*, provider: str, cli_model: str | None) -> str:
     defaults = provider_defaults(provider)
-    model = (cli_model or os.getenv(defaults["model_env"]) or "").strip()
+    override = os.getenv("CODEX_MODEL_STEP04", "").strip() if provider == "codex_cli" else ""
+    model = (cli_model or override or os.getenv(defaults["model_env"]) or "").strip()
     if not model:
         raise ProviderConfigurationError(
             f"{provider} requires model configuration in envi/api_keys.env ({defaults['model_env']})"
@@ -409,8 +481,8 @@ def validate_provider_api_key(*, provider: str, api_key_env: str, api_key: str |
 
 def resolve_base_url(*, provider: str, cli_base_url: str | None, cli_openai_base_url: str | None = None) -> str:
     defaults = provider_defaults(provider)
-    if provider == "codex_cli":
-        return "codex_cli"
+    if provider in CLI_PROVIDERS:
+        return provider
     if provider == "openai":
         # Do not inherit OPENAI_BASE_URL.  A non-official route must be an explicit CLI choice.
         return (cli_openai_base_url or OFFICIAL_OPENAI_BASE_URL).strip().rstrip("/")
@@ -1023,7 +1095,7 @@ class CodexCLIProvider(_RetryingProvider):
         return prompt, developer_instructions, images
 
     def complete(self, *, messages: list[dict[str, Any]], model: str, max_tokens: int, schema: dict[str, Any] | None = None, schema_name: str = "response", structured_output_mode: str = "auto", enable_thinking: bool = False, temperature: float = 0.0, top_p: float = 1.0, image_detail: str = "original", reasoning_effort: str | None = None) -> ProviderResponse:
-        del max_tokens, schema_name, enable_thinking, temperature, top_p, image_detail
+        del max_tokens, enable_thinking, temperature, top_p, image_detail
         if structured_output_mode == "off":
             raise ProviderConfigurationError("Codex CLI provider requires structured output")
         if schema is None:
@@ -1140,6 +1212,274 @@ class CodexCLIProvider(_RetryingProvider):
                     attempt_usage=(None,) * (retry_count + 1),
                 )
         raise ProviderError(f"Codex CLI request failed after retry loop: {last_failure or 'unknown'}")
+
+
+class AntigravityCLIProvider(_RetryingProvider):
+    """One headless turn. Require evidence of every workspace image read."""
+
+    provider_name = "antigravity_cli"
+    api_family = "responses"
+    endpoint_id = "antigravity_cli"
+
+    def __init__(self, *, timeout_seconds: float, max_retries: int, retry_backoff_seconds: float) -> None:
+        super().__init__(timeout_seconds=timeout_seconds, max_retries=max_retries, retry_backoff_seconds=retry_backoff_seconds)
+        configured = os.getenv("AGY_BIN", "").strip() or "agy"
+        self.agy_bin = shutil.which(configured)
+        if not self.agy_bin:
+            raise ProviderConfigurationError("Antigravity CLI executable not found; configure AGY_BIN")
+        self.agy_bin = str(Path(self.agy_bin).resolve())
+        if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0 or self.max_retries < 0:
+            raise ProviderConfigurationError("Antigravity CLI requires positive timeout and non-negative retries")
+
+    @staticmethod
+    def _image(value: Any, directory: Path, index: int) -> Path:
+        import base64
+        import io
+        from PIL import Image
+
+        url = value.get("url") if isinstance(value, dict) else value
+        header, _, encoded = url.partition(",") if isinstance(url, str) else ("", "", "")
+        extension = {"data:image/png;base64": "png", "data:image/jpeg;base64": "jpeg",
+                     "data:image/gif;base64": "gif"}.get(header)
+        if not extension or not encoded:
+            raise ProviderConfigurationError("Antigravity CLI requires a base64 PNG, JPEG or GIF")
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+            with Image.open(io.BytesIO(raw)) as img:
+                if img.format != extension.upper() or getattr(img, "is_animated", False):
+                    raise ValueError
+                img.verify()
+            with Image.open(io.BytesIO(raw)) as img:
+                img.load()
+        except (ValueError, OSError, SyntaxError, Image.DecompressionBombError):
+            raise ProviderConfigurationError(f"Invalid Antigravity CLI image {index}") from None
+        path = directory / f"image_{index:04d}.{extension}"
+        path.write_bytes(raw)
+        return path
+
+    @classmethod
+    def _text_event(cls, messages: list[dict[str, Any]], directory: Path) -> tuple[bytes, list[Path]]:
+        images: list[Path] = []
+        sections = []
+        for message in messages:
+            role = message.get("role")
+            if role not in {"system", "developer", "user", "assistant"}:
+                raise ProviderConfigurationError("unsupported Antigravity CLI message role")
+            content = message.get("content")
+            if isinstance(content, str):
+                parts = [content]
+            elif isinstance(content, list):
+                parts = []
+                for item in content:
+                    if isinstance(item, dict) and item.get("type") in {"image_url", "input_image"}:
+                        images.append(cls._image(item.get("image_url"), directory, len(images) + 1))
+                        parts.append(f"[Image {len(images)}] {images[-1]}")
+                        continue
+                    if not isinstance(item, dict) or item.get("type") not in {"text", "input_text"} or not isinstance(item.get("text"), str):
+                        raise ProviderConfigurationError("unsupported Antigravity CLI content item")
+                    parts.append(item["text"])
+            else:
+                raise ProviderConfigurationError("unsupported Antigravity CLI message content")
+            sections.append(f"[{role}]\n" + "\n\n".join(parts))
+        prompt = "\n\n".join(sections)
+        instruction = (
+            f"Read all {len(images)} numbered images with read_file at high resolution, once each "
+            "in numeric order before answering. Each marker is the image at that position. "
+            "Use no other tools. Never guess unreadable content."
+            if images else "Do not use tools."
+        )
+        event = {"event": "user", "message": {"content": instruction + "\n\n" + prompt}}
+        return (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"), images
+
+    @staticmethod
+    def _result(stdout: bytes, images: list[Path], model: str) -> dict[str, Any]:
+        try:
+            events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+        except (ValueError, UnicodeError):
+            raise ProviderError("Antigravity CLI returned invalid NDJSON") from None
+        results = [row.get("result") for row in events if isinstance(row, dict) and row.get("event") == "result"]
+        if len(results) != 1 or not isinstance(results[0], dict):
+            raise ProviderError("Antigravity CLI did not return exactly one result")
+        result = results[0]
+        if result.get("status") != "SUCCESS":
+            return result
+        reads = []
+        for row in events:
+            if not isinstance(row, dict):
+                raise ProviderError("Invalid Antigravity CLI event")
+            if row.get("event") == "init" and (
+                not isinstance(row.get("init"), dict) or row["init"].get("model") != model
+            ):
+                raise ProviderError("Unexpected Antigravity CLI model")
+            step = row.get("step_update", {})
+            if not isinstance(step, dict):
+                raise ProviderError("Invalid Antigravity CLI step")
+            if step.get("step_type") != "tool":
+                continue
+            if step.get("tool_name") != "read_file" or step.get("state") not in {"ACTIVE", "DONE"} or step.get("error"):
+                raise ProviderError("Unexpected or unsuccessful Antigravity CLI tool")
+            if step["state"] == "DONE":
+                info = step.get("tool_info")
+                params = info.get("parameters") if isinstance(info, dict) else None
+                path = params.get("Path") if isinstance(params, dict) else None
+                if not isinstance(path, str):
+                    raise ProviderError("Missing Antigravity CLI read path")
+                reads.append(Path(path))
+        if reads != images:
+            raise ProviderError("Antigravity CLI image reads missing, duplicated or out of order")
+        return result
+
+    @staticmethod
+    def _failure(result: dict[str, Any], stderr: bytes, returncode: int) -> str:
+        """Classify CLI diagnostics without including them in logs or exceptions."""
+        error = str(result.get("error") or "").casefold()
+        # For startup errors (such as flag parsing) there may be no result event.
+        diagnostic = error or stderr[-65536:].decode("utf-8", errors="replace").casefold()
+        diagnostic = " ".join(diagnostic.split())
+        quota_periods = {
+            "weekly": r"weekly|week",
+            "five-hour": r"five[ -]hour|5[ -]hour",
+            "hourly": r"hourly|hour",
+        }
+        for period, pattern in quota_periods.items():
+            if re.search(rf"\b(?:{pattern})\b.{{0,35}}\b(?:quota|limit)\b.{{0,35}}\b(?:reached|exhausted|exceeded|used up)\b", diagnostic):
+                raise AntigravityTerminalError(f"{period} quota exhausted")
+        if any(marker in diagnostic for marker in (
+            "individual quota reached", "out of ai credits",
+        )) or ("quota" in diagnostic and "resets in" in diagnostic):
+            raise AntigravityTerminalError("account quota exhausted")
+        if any(marker in diagnostic for marker in (
+            "authentication required", "not logged into antigravity", "please sign in",
+            "login required", "credentials expired", "token has expired", "invalid_grant",
+            "unauthenticated",
+        )) or re.search(r"\b(?:http(?: status)?|status(?: code)?)\s*[=:]?\s*401\b", diagnostic):
+            raise AntigravityTerminalError("Google login required or expired")
+        if "invalid model selection" in diagnostic:
+            raise AntigravityTerminalError("unsupported model or effort")
+        if any(marker in diagnostic for marker in (
+            "flag provided but not defined", "flags provided but not defined", "unknown flag",
+            "requires --output-format",
+        )) or re.search(r"\binvalid (?:argument|value)\b.{0,80}\bfor (?:flag|option)\b", diagnostic):
+            raise AntigravityTerminalError("invalid CLI option or argument")
+        if any(marker in diagnostic for marker in (
+            "invalid --json-schema", "invalid json schema", "failed to parse json schema",
+            "failed to read json schema",
+        )):
+            raise AntigravityTerminalError("invalid CLI JSON Schema")
+
+        finish_reason = str(result.get("finished_reason") or "").casefold()
+        if finish_reason in {"timeout", "timed_out"} or any(marker in diagnostic for marker in (
+            "deadline exceeded", "timed out", "print timeout",
+        )):
+            return "timeout"
+        if any(marker in diagnostic for marker in ("too many requests", "rate limit")) or re.search(
+            r"\b(?:http(?: status)?|status(?: code)?)\s*[=:]?\s*429\b", diagnostic
+        ):
+            return "temporary request rate limit"
+        if any(marker in diagnostic for marker in (
+            "connection reset", "connection refused", "temporary failure in name resolution",
+            "network is unreachable", "no such host", "unexpected eof",
+        )):
+            return "temporary network failure"
+        if any(marker in diagnostic for marker in (
+            "service unavailable", "internal server error", "bad gateway", "gateway timeout",
+        )) or re.search(r"\b(?:http(?: status)?|status(?: code)?)\s*[=:]?\s*5\d\d\b", diagnostic):
+            return "temporary server failure"
+        return f"exit_code={returncode}" if returncode else "unsuccessful result status"
+
+    def complete(self, *, messages: list[dict[str, Any]], model: str, max_tokens: int, schema: dict[str, Any] | None = None, schema_name: str = "response", structured_output_mode: str = "auto", enable_thinking: bool = False, temperature: float = 0.0, top_p: float = 1.0, image_detail: str = "original", reasoning_effort: str | None = None) -> ProviderResponse:
+        del max_tokens, enable_thinking, temperature, top_p, image_detail
+        if schema is None or structured_output_mode == "off":
+            raise ProviderConfigurationError("Antigravity CLI requires a JSON schema")
+        model = request_model(self.provider_name, model, reasoning_effort)
+        effort = reasoning_effort if model in _AGY_FIXED else None
+        logging.info("agy request schema=%s model=%s effort=%s", schema_name, model,
+                     reasoning_effort or antigravity_model_effort(model))
+        started = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="aifs_agy_") as directory:
+            request, images = self._text_event(messages, Path(directory).resolve())
+            settings = {
+                "agentMode": "", "toolPermission": "request-review",
+                "permissions": {"deny": [f"{action}(*)" for action in (
+                    "command", "unsandboxed", "write_file", "read_url", "execute_url", "mcp"
+                )]},
+            }
+            Path(directory, "output.schema.json").write_text(
+                json.dumps(schema, ensure_ascii=False), encoding="utf-8"
+            )
+            command = [
+                self.agy_bin, "--no-server", "--disable-slash-commands", "--model", model,
+                "--settings", json.dumps(settings),
+                "--input-format", "stream-json", "--output-format", "stream-json",
+                "--json-schema", "output.schema.json", "--print-timeout",
+                f"{max(1, math.ceil(self.timeout_seconds * 1000))}ms", "--print", "",
+            ]
+            if effort is not None:
+                command.extend(["--effort", effort])
+            for attempt in range(self.max_retries + 1):
+                tick = time.monotonic()
+                origin = "python_limit"
+                rc = None
+                markers = []
+                try:
+                    proc = subprocess.run(command, cwd=directory, input=request, capture_output=True,
+                                          timeout=self.timeout_seconds, check=False)
+                except subprocess.TimeoutExpired:
+                    failure = "timeout"
+                except OSError as exc:
+                    raise ProviderError(f"Antigravity CLI execution failed: {type(exc).__name__}") from None
+                else:
+                    try:
+                        result = self._result(proc.stdout, images, model)
+                    except ProviderError:
+                        if proc.returncode == 0:
+                            raise
+                        result = {}
+                    if proc.returncode == 0 and result.get("status") == "SUCCESS":
+                        output = result.get("structured_output")
+                        if not isinstance(output, dict):
+                            raise ProviderError("Antigravity CLI returned no structured_output object")
+                        counts = result.get("usage")
+                        usage = _normalise_usage(counts)
+                        if usage and isinstance(counts, dict):
+                            for source, target in (("thinking_tokens", "reasoning_tokens"),
+                                                   ("cache_read_tokens", "cached_input_tokens")):
+                                if isinstance(counts.get(source), int):
+                                    usage[target] = counts[source]
+                        return ProviderResponse(
+                            content=json.dumps(output, ensure_ascii=False, allow_nan=False),
+                            model=model, retry_count=attempt, usage=usage,
+                            elapsed_seconds=round(time.monotonic() - started, 3),
+                            provider=self.provider_name, api_family=self.api_family,
+                            status="completed", structured_output_used=True,
+                            attempt_usage=(None,) * attempt + (usage,),
+                        )
+                    rc = proc.returncode
+                    origin = "cli_result" if result else "cli_process"
+                    # Only emit fixed labels, never CLI text or the request.
+                    for source, value in (("reason", result.get("finished_reason")),
+                                          ("error", result.get("error")),
+                                          ("stderr", proc.stderr[-65536:].decode("utf-8", "replace"))):
+                        text = " ".join(str(value or "").lower().replace("_", " ").split())
+                        for token in ("timeout", "timed out", "deadline exceeded", "print timeout",
+                                      "gateway timeout", "dial tcp", "lookup", "tls handshake",
+                                      "i/o timeout", "connection", "proxy", "429", "504", "503",
+                                      "read file", "language server", "context canceled"):
+                            if token in text:
+                                markers.append(source + "." + token.replace(" ", "_"))
+                    failure = self._failure(result, proc.stderr, proc.returncode)
+                if failure == "timeout":
+                    print(f"AGY_TIMEOUT attempt={attempt+1}/{self.max_retries+1} "
+                          f"source={origin} rc={rc} elapsed_s={time.monotonic()-tick:.3f} "
+                          f"limit_s={self.timeout_seconds} model={model} images={len(images)} "
+                          f"stdin_bytes={len(request)} markers={','.join(markers) or 'none'}",
+                          file=sys.stderr, flush=True)
+                if attempt == self.max_retries:
+                    raise ProviderError(f"Antigravity CLI request failed: {failure}")
+                delay = self._retry_delay(attempt)
+                logging.warning("provider retry provider=antigravity_cli reason=%s attempt=%s wait=%.1fs", failure, attempt + 1, delay)
+                time.sleep(delay)
+        raise AssertionError("Antigravity CLI retry loop did not execute")
 
 
 class OpenAICompatibleProvider(_RetryingProvider):
@@ -1421,8 +1761,9 @@ class OpenAIResponsesProvider(_RetryingProvider):
 
 def build_provider(*, provider: str, base_url: str | None, api_key_env: str | None, timeout_seconds: float, max_retries: int, retry_backoff_seconds: float = 5.0, openai_base_url: str | None = None) -> AIProvider:
     defaults = provider_defaults(provider)
-    if provider == "codex_cli":
-        return CodexCLIProvider(
+    if provider in CLI_PROVIDERS:
+        cli_provider = CodexCLIProvider if provider == "codex_cli" else AntigravityCLIProvider
+        return cli_provider(
             timeout_seconds=timeout_seconds,
             max_retries=max_retries,
             retry_backoff_seconds=retry_backoff_seconds,

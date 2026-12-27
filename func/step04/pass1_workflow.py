@@ -1,5 +1,6 @@
 """Step step04 workflow responsibility; original function bodies preserved."""
 from __future__ import annotations
+from func.shared.ai_provider import AntigravityTerminalError, RESPONSES_SCHEMA_PROVIDERS, SUPPORTED_PROVIDERS
 from func.shared.synoptic_policy import synoptic_context_hours
 from . import pass1_context as _step_context
 AIFS_NATIVE_SPATIAL_INTERVAL_DEGREES = getattr(_step_context, 'AIFS_NATIVE_SPATIAL_INTERVAL_DEGREES')
@@ -3176,6 +3177,8 @@ def create_or_resume_candidate_discovery(
                     value, raw, provider, meteorological_qc = proposed, proposed_raw, proposed_provider, proposed_qc
                     # Working state is diagnostic only; never a validated checkpoint.
                     write_json(working_path, working_value)
+            except AntigravityTerminalError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 entry["status"] = "rejected"
                 entry["reason"] = sanitize_failure_text(str(exc))[:1200]
@@ -4630,7 +4633,7 @@ def main(*, checkpoint_publisher: Callable[[str, str], None] | None = None, prel
     )
     parser.add_argument("--init", required=True, help="Initialization time YYYYMMDDHH")
     parser.add_argument("--root", default=".")
-    parser.add_argument("--provider", default=None, choices=["openai", "codex_cli", "openai_compatible"])
+    parser.add_argument("--provider", default=None, choices=sorted(SUPPORTED_PROVIDERS))
     parser.add_argument("--base-url", default=None, help="Base URL for compatible HTTP providers.")
     parser.add_argument("--openai-base-url", default=None, help="Explicit non-default OpenAI Responses API base URL; official OpenAI uses https://api.openai.com/v1.")
     parser.add_argument("--model", default=None, help="Deprecated for AIFSHeavyRain: model selection is controlled by envi/api_keys.env only.")
@@ -4811,7 +4814,7 @@ def main(*, checkpoint_publisher: Callable[[str, str], None] | None = None, prel
     try:
         if args.model is not None:
             raise ProviderConfigurationError(
-                "model selection is env-file-only; edit AIFS_MODEL_STEP04 in envi/api_keys.env and do not pass --model"
+                "model selection is env-file-only; edit the selected provider's MODEL_STEP04 (CODEX_, AGY_ or AIFS_) in envi/api_keys.env and do not pass --model"
             )
         settings = resolve_ai_settings(
             cli_provider=args.provider,
@@ -4834,7 +4837,7 @@ def main(*, checkpoint_publisher: Callable[[str, str], None] | None = None, prel
         if settings.model.source != "env_file":
             raise ProviderConfigurationError(
                 "model must come from envi/api_keys.env only; "
-                f"resolved source={settings.model.source!r}. Configure AIFS_MODEL_STEP04 in the project env file and remove process-environment model overrides."
+                f"resolved source={settings.model.source!r}. Configure the selected provider's MODEL_STEP04 (CODEX_, AGY_ or AIFS_) in the project env file and remove process-environment model overrides."
             )
     except ProviderConfigurationError as exc:
         print(f"step05 configuration failed: {exc}", file=sys.stderr)
@@ -4847,7 +4850,7 @@ def main(*, checkpoint_publisher: Callable[[str, str], None] | None = None, prel
     args.reasoning_effort_candidate_discovery = settings.reasoning_efforts["candidate_discovery"].value
     args.reasoning_effort_candidate_plan = settings.reasoning_efforts["candidate_plan"].value
     if args.max_tokens_candidate_plan is None:
-        args.max_tokens_candidate_plan = 8000 if args.provider in {"openai", "codex_cli"} else 32000
+        args.max_tokens_candidate_plan = 8000 if args.provider in RESPONSES_SCHEMA_PROVIDERS else 32000
     defaults = provider_defaults(args.provider)
     api_key_env = args.api_key_env or defaults["api_key_env"]
 
@@ -4949,7 +4952,7 @@ def main(*, checkpoint_publisher: Callable[[str, str], None] | None = None, prel
                     + ", ".join(hierarchical_missing)
                 )
         transport_paths = _openai_transport_schema_paths(root)
-        if args.provider in {"openai", "codex_cli"}:
+        if args.provider in RESPONSES_SCHEMA_PROVIDERS:
             missing_transport = [rel(root, path) for path in transport_paths.values() if not path.is_file()]
             if missing_transport:
                 raise FileNotFoundError(
@@ -5091,7 +5094,7 @@ def main(*, checkpoint_publisher: Callable[[str, str], None] | None = None, prel
             provider=provider_client,
             image_detail=args.image_detail,
             reasoning_efforts=reasoning_efforts,
-            transport_schemas={key: load_json(path) for key, path in transport_paths.items()} if args.provider in {"openai", "codex_cli"} else {},
+            transport_schemas={key: load_json(path) for key, path in transport_paths.items()} if args.provider in RESPONSES_SCHEMA_PROVIDERS else {},
         )
 
         final_validated_path = pass1_dir / "ai_candidate_response.validated.json"

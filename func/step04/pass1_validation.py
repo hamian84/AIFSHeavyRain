@@ -2195,7 +2195,7 @@ def build_system_direct_precipitation_coverage_audit(
             for key in (
                 "forecast_hour", "region_id", "region_name_ko", "region_role",
                 "overlap_group_id", "maximum_6h_mm", "p95_6h_mm", "mean_6h_mm",
-                "max_location", "candidate_generation_required",
+                "max_location", "region_bbox", "candidate_generation_required",
             )
         }
         row["coverage_status"] = "covered" if covered_by else "uncovered"

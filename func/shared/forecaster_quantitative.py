@@ -19,7 +19,14 @@ _PRECIP = frozenset({"tp_6h_increment_mm", "tp_accum_mm"})
 # A peak/maximum at one lead time is a value/position question, not a
 # temporal comparison.  Do not force a different statistic's two-time QREL.
 _TIME_QUESTION = re.compile(r"이후|전후|변화|약해|약화|감소|줄어|증가|늘어|강해|유지|지속")
-_MAX_QUESTION = re.compile(r"최대\s*(?:6\s*시간\s*)?강수량|6\s*시간\s*강수량(?:의|\s*)\s*(?:최대|최댓값)|강수\s*강도.{0,15}최대|최대\s*위치")
+_MAX_PRECIP_6H = re.compile(
+    r"최대\s*6\s*시간\s*(?:누적\s*)?강수량"
+    r"|6\s*시간\s*최대\s*(?:누적\s*)?강수량"
+    r"|6\s*시간\s*(?:누적\s*)?강수량\s*(?:의\s*)?(?:최대|최댓값)"
+)
+_MAX_QUESTION = re.compile(
+    _MAX_PRECIP_6H.pattern + r"|최대\s*강수량|강수\s*강도.{0,15}최대|최대\s*위치"
+)
 _MEAN_QUESTION = re.compile(r"평균\s*(?:6\s*시간\s*)?강수량|6\s*시간\s*강수량(?:의|\s*)\s*평균|권역\s*평균")
 _PRECIP_QUESTION = re.compile(r"강수량|강수\s*강도")
 _NUMBER_BOUNDARY = r"(?<![\d.]){}(?![\d.])"
@@ -182,12 +189,14 @@ def question_answer_errors(questions: list[dict[str, Any]], verified_relations: 
                 if not paired:
                     errors.append(f"{question_id}: {hour_token} is not paired with its verified value {value} mm")
             if fact["statistic"] == "max":
-                if not re.search(r"(?:최대\s*6\s*시간\s*강수량|6\s*시간\s*강수량(?:의|\s*)\s*(?:최대|최댓값))", answer):
+                if not _MAX_PRECIP_6H.search(answer):
                     errors.append(f"{question_id}: answer must identify regional maximum 6-hour precipitation")
             else:
                 if not re.search(r"(?:평균\s*6\s*시간\s*강수량|6\s*시간\s*강수량(?:의|\s*)\s*평균|6\s*시간\s*평균\s*강수량)", answer):
                     errors.append(f"{question_id}: answer must identify regional mean 6-hour precipitation")
-                if not any(f["statistic"] == "max" for f in facts) and re.search(r"최대\s*6\s*시간\s*강수량|격자\s*최대(?:값)?", answer):
+                if not any(f["statistic"] == "max" for f in facts) and (
+                    _MAX_PRECIP_6H.search(answer) or re.search(r"격자\s*최대(?:값)?", answer)
+                ):
                     errors.append(f"{question_id}: regional mean is incorrectly described as a grid maximum")
             if fact["direction"] == "decrease":
                 if not re.search(r"감소|낮아|줄어|약화", answer):
@@ -202,7 +211,7 @@ def question_answer_errors(questions: list[dict[str, Any]], verified_relations: 
             # 'not known'. Reject a denial explicitly targeting the measured
             # quantitative comparison, but allow uncertainty for *other* regions.
             for sentence in re.split(r"(?<=[.?!。])\s*", answer):
-                if ("정량" in sentence or "최대 6시간 강수량" in sentence or "평균 6시간 강수량" in sentence) and re.search(r"확정.{0,8}(?:어렵|불가|없)|(?:알|판단|확인|계산|산출).{0,7}수\s*없|불명확", sentence):
+                if ("정량" in sentence or _MAX_PRECIP_6H.search(sentence) or "평균 6시간 강수량" in sentence) and re.search(r"확정.{0,8}(?:어렵|불가|없)|(?:알|판단|확인|계산|산출).{0,7}수\s*없|불명확", sentence):
                     if not re.search(r"다른\s*(?:운영)?권역|후보\s*전체|전체\s*권역|다른\s*지역", sentence):
                         errors.append(f"{question_id}: denies an available quantitative comparison")
     return errors

@@ -85,6 +85,7 @@ def _check_fingerprint(
         },
         "quantitative_validation_contract_version": QUANTITATIVE_VALIDATION_CONTRACT_VERSION,
         "resolved_requests": request_state,
+        **_physical_input_context(entries),
         "prompt_sha256": prompt_hash,
         "output_schema_sha256": schema_hash,
         "provider": config,

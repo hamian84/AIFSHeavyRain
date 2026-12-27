@@ -1,3 +1,26 @@
+# 운영 시스템 구조 및 입출력 계약
+
+2026-12-27 KST 갱신 · [기준 커밋 d7c838d](https://github.com/hamian84/AIFSHeavyRain/commit/d7c838d88a256c1c166a6329203dbe2ba0b5f16b) · v03·v04 병합 전 검토본
+
+## v03·v04 실행 및 자료 재사용
+
+Step04·07·08은 `func/shared/ai_provider.py`를 통해 `codex_cli` 또는 `antigravity_cli`를 호출할 수 있다. Step04 결과는 공급자별 경로에 저장된다. 공급자를 바꾸면 기존 후보가 그대로 재사용된다고 가정할 수 없다.
+
+| 작업 목적 | 2026122600에서 확인한 재수행 범위 |
+|---|---|
+| 새 Step04 출처에 운영 감사 저장 | Step04~10. 새 출처 파일의 `operational_direct_signal_audit`를 확인한다. 후보 요청이 달라질 수 있어 Step05·06도 다시 만든다. |
+| 기존 후보로 물리량 해석과 강수 시계열 갱신 | Step06 입력이 유효하면 Step07~10. 모든 후보를 대상으로 지문이 일치하는 판독만 재사용한다. |
+| 기존 이력의 비교 화면만 갱신 | Step10. 원본 확인에 실패하면 운영 집계는 확인 불가로 표시한다. 기존 Step04 출처는 그대로 둔다. |
+
+Step05 강수 영상의 점선은 판정 대상 권역의 경계다. Step08의 후보별 강수 통계는 후보영역과 권역이 겹치는 범위에서 산출하므로 Step02 권역 전체 최대값과 다를 수 있다.
+
+## 2026-12-27 운영 직접강수 감사와 종합판단 입력
+
+- Step04의 광역 영상 감사 단위는 Group Summary·강수 영상·시각이다. 운영 직접강수 감사 단위는 Step02 위험순위 대상 운영권역·시각이다. 최대 1.0 mm/6h부터 감사하고, 후보 생성 의무는 실행 카탈로그의 후보 기준을 따른다. 후보의 탐지 유형, 강수 신호, 시간창, 공간 근접 또는 중첩, 강수 영상/시각 근거를 원래 coverage 검증으로 확인한다.
+- Step04 출처의 `operational_direct_signal_audit`에는 두 임계값, 운영권역 범위와 최대값 위치, 후보 연결 및 미연결 사유를 기록한다. Step10은 영상 관찰과 운영 기준을 두 카드로 표시하며, 기존 이력의 운영 감사는 보관된 Step03의 Step02 SHA-256이 실제 원본과 일치할 때만 재집계한다.
+- Step07은 관련 이미지와 Step05 특성에 적용되는 물리량 정의를 공통 코드에서 읽는다. 바람의 방향 기준과 수렴·원본 omega의 부호를 해석 전에 제공한다. 관련 정의는 Check 입력 지문에도 들어간다. 기존 합의, 마이너리티 및 근거 검증 계약을 사용한다.
+- Step08의 보조 강수 시계열은 Step07이 검증한 6시간 강수 비교의 Step05 요청·권역·통계량을 기준으로 원래 요청의 값만 가져온다. 공간 범위는 운영권역 마스크와 후보영역의 교집합이다. 결측을 보존하고 인접한 6시간 간격의 표시값 차분과 표본 극값 시각을 제공한다. 추가 QREL은 생성하지 않는다.
+
 ## 2026-11-18 독립 개발본 변경사항 (당시 main 미반영)
 
 Step01~02는 기존 수집/개요 유지.
@@ -10,11 +33,9 @@ Step08: 검증 가능한 종관환경을 원래 final_assessment에 통합.
 Step09: 설명 전용 종관 Check의 운영 판단 필드 혼입 방지.
 Step10: 종합판단 내 종관 이미지·정량 표 및 JSON·HTML·해시 참조 검증.
 WEB_PUBLISH 및 CLEANUP 구조와 4일 런타임 보존 정책은 수정하지 않음.
-추가 설명과 제약: docs/SYNOPTIC_INTEGRATION.md.
+관련 시험은 [검증 이력](VALIDATION_HISTORY.md)을 참고한다.
 
-# 운영 시스템 구조 및 입출력 계약
-
-**이번 변경 기준(2026-11-26):** GitHub `main` [`c619c10`](https://github.com/hamian84/AIFSHeavyRain/commit/c619c10cf9c96a048f1abbe6cfdedf60f7cdcaa6), 작업 브랜치 `fix/step04-verification-contract-20261126`. Step04 계약과 복구 변경은 4.1절에 기록한다. 아래 이전 기준은 당시 구조 검토의 이력이다.
+**당시 변경 기준(2026-11-26):** GitHub `main` [`c619c10`](https://github.com/hamian84/AIFSHeavyRain/commit/c619c10cf9c96a048f1abbe6cfdedf60f7cdcaa6), 작업 브랜치 `fix/step04-verification-contract-20261126`. Step04 계약과 복구 변경은 4.1절에 기록한다. 아래 이전 기준은 당시 구조 검토의 이력이다.
 
 **이전 적용 기준:** GitHub `main` 병합 커밋 [`15b0e07`](https://github.com/hamian84/AIFSHeavyRain/commit/15b0e076f897a77cdd7f5fd6d6ea8ee966997b60) (2026-11-08, PR #5). 이전 검토 기준은 `d37500b`와 작업 브랜치 코드 커밋 [`945320f`](https://github.com/hamian84/AIFSHeavyRain/commit/945320fed4003102e072197734dc033936df6dd3). 2026-11-03 UTC(`2026110300`) 수행자료는 당시 운영 검증 증거로 보존하며, 현행 Step04/07/08 모듈 경로는 PR #5가 병합된 `main`을 기준으로 확인했다. 일부 코드 내부 상세 구현은 대표 모듈·회귀 테스트·저장 산출물로 확인한 수준이며 모든 런타임 분기를 전수 실행한 것은 아니다.
 
@@ -102,7 +123,7 @@ WEB_PUBLISH 및 CLEANUP 구조와 4일 런타임 보존 정책은 수정하지 �
 
 ### 4.3.1 2026-11-13 Step07 정량연결 수정의 적용 상태
 
-- **확인된 GitHub `main` (`15b0e07`)**: `majority + not_strengthen` 수렴 정량 연결 기능이 구현되어 있고, `majority + strengthen`에서 정량 범위가 `null`이면 모델이 정량 관계를 직접 작성해야 한다. 이 문서 갱신 시점에는 신규 강화 연결 수정이 공개 `main`에 **미반영**임.
+- **당시 확인된 GitHub `main` (`15b0e07`)**: `majority + not_strengthen` 수렴 정량 연결 기능이 구현되어 있고, `majority + strengthen`에서 정량 범위가 `null`이면 모델이 정량 관계를 직접 작성해야 한다. 이 문서 갱신 시점에는 신규 강화 연결 수정이 공개 `main`에 **미반영**임.
 - **사용자 운영 적용 확인(병합 예정 수정본)**: Step04에 명시된 두 시각과 `convergence925_1e5_s`의 후보 중첩 운영권역 범위가 유일하고 유효한 경우 기존 Step05 선택자·비교 함수로 자료를 연결. 값의 방향에 반하는 AI 결론은 기존 검증으로 거부. 모호하거나 자료가 누락된 레거시 범위는 임의로 유추하지 않음.
 - 수정본 파일: `func/step07/checks_analysis.py`, `checks_context.py`, `checks_support.py`, `checks_validation.py`, `checks_workflow.py`, `prompts/step04/candidate_plan.ko.md`. Step05 자료 생성·Step08~10 계약은 변경 대상 아님.
 - **운영 검증 경계:** 사용자 정상 수행 보고가 있지만 수정 후 전체 로그·웹 결과 독립 검증은 수행하지 않았으며, 코드가 Git에 병합된 후에는 본 항목을 현재 상태에 맞춰 갱신해야 함.

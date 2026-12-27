@@ -5409,7 +5409,11 @@ def _render_comprehensive_assessment(text: str, init: str) -> str:
     value = text.strip()
     if not value:
         return '<p class="empty-inline">종합판단 없음</p>'
-    return f'<p>{_render_text(value, init)}</p>'
+    return "".join(
+        f'<p>{_render_text(paragraph.strip(), init)}</p>'
+        for paragraph in re.split(r"\r?\n[ \t]*\r?\n", value)
+        if paragraph.strip()
+    )
 
 
 def _render_operational_guidance(candidate: dict[str, Any], init: str) -> str:
@@ -6051,7 +6055,7 @@ def _render_non_surface_candidate(candidate: dict[str, Any], assets_by_id: dict[
         f'<span class="signal-badge quiet">{escape(_candidate_status_label(candidate))}</span>'
         '</div>'
         f'<p class="non-surface-time">{_render_time(candidate["effective_time_window"], init)}</p>'
-        f'<p>{_render_text(candidate["final_assessment"], init)}</p>'
+        f'{_render_comprehensive_assessment(candidate["final_assessment"], init)}'
         f'<p class="validation-reason"><strong>표출 판단</strong> {_render_text(candidate["validation_reason"], init)}</p>'
         f'{gallery_html}'
         '</article>'
