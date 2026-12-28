@@ -24,6 +24,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import copy
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
+from uuid import uuid4
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Protocol
@@ -792,6 +796,13 @@ def _lower_transport_schema(value: Any, root: dict[str, Any]) -> Any:
 
 def build_openai_transport_schema(canonical_schema: dict[str, Any]) -> dict[str, Any]:
     """Build an OpenAI strict-schema subset without changing the business schema."""
+    # Preserve property order in the transport contract and isolate callers.
+    return copy.deepcopy(_openai_transport_revision(json.dumps(canonical_schema, ensure_ascii=False, separators=(",", ":"))))
+
+
+@lru_cache(maxsize=32)
+def _openai_transport_revision(schema_text: str) -> dict[str, Any]:
+    canonical_schema = json.loads(schema_text)
     transport = _lower_transport_schema(copy.deepcopy(canonical_schema), canonical_schema)
     if not isinstance(transport, dict):
         raise ProviderConfigurationError("transport schema root must be an object")
@@ -929,6 +940,112 @@ class _RetryingProvider:
 
     def _retry_delay(self, attempt: int, headers: Any = None) -> float:
         return _retry_after_seconds(headers) or self.retry_backoff_seconds * (2**attempt) + random.uniform(0.0, min(1.0, self.retry_backoff_seconds))
+
+
+
+_request_metrics_context: ContextVar[dict[str, Any] | None] = ContextVar(
+    "aifs_request_metrics_context", default=None
+)
+
+
+@contextmanager
+def ai_request_context(init: str | None, step: str, **identifiers: Any):
+    """Bind workflow identifiers locally, without including them in model input."""
+    token = _request_metrics_context.set({"init": init, "step": step, **identifiers})
+    try:
+        yield
+    finally:
+        _request_metrics_context.reset(token)
+
+
+def complete_with_metrics(provider: AIProvider, **request: Any) -> ProviderResponse:
+    context = _request_metrics_context.get() or {}
+    logger = logging.getLogger(f"aifsheavyrain.{context.get('init')}.{context.get('step')}")
+    if not logger.handlers:
+        logger = logging.getLogger()
+    if not logger.isEnabledFor(logging.INFO):
+        return provider.complete(**request)
+
+    text_bytes = image_count = 0
+    for message in request["messages"]:
+        content = message.get("content")
+        if isinstance(content, str):
+            text_bytes += len(content.encode("utf-8"))
+        elif isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") in {"image_url", "input_image"}:
+                    image_count += 1
+                elif isinstance(part.get("text"), str):
+                    text_bytes += len(part["text"].encode("utf-8"))
+    request_id = uuid4().hex
+    metadata = {
+        **context,
+        "request_id": request_id,
+        "schema": request.get("schema_name"),
+        "provider": provider.provider_name,
+        "model": request.get("model"),
+        "reasoning_effort": request.get("reasoning_effort"),
+        "message_text_bytes": text_bytes,
+        "images": image_count,
+        "started_utc_epoch": time.time(),
+    }
+    started = time.monotonic()
+    token = _request_metrics_context.set({**context, "request_id": request_id})
+    response = None
+    failure_type = None
+    try:
+        response = provider.complete(**request)
+        return response
+    except BaseException as exc:
+        failure_type = type(exc).__name__
+        raise
+    finally:
+        _request_metrics_context.reset(token)
+        usage = response.usage if response is not None else None
+        logger.info(
+            "AI_REQUEST_METRICS %s",
+            json.dumps({
+                **metadata,
+                "ended_utc_epoch": time.time(),
+                "elapsed_seconds": round(time.monotonic() - started, 3),
+                "retry_count": response.retry_count if response is not None else None,
+                "failure_type": failure_type,
+                "usage_available": bool(
+                    usage and any(value is not None for value in usage.values())
+                ),
+                "usage": usage,
+            }, ensure_ascii=False, separators=(",", ":")),
+        )
+
+
+def _codex_jsonl_usage(stdout: bytes | None) -> dict[str, int] | None:
+    usage = None
+    for line in (stdout or b"").splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "turn.started" or event.get("type") == "turn.failed":
+            usage = None
+        elif event.get("type") == "turn.completed":
+            usage = event.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    fields = {
+        "input_tokens": "input_tokens",
+        "output_tokens": "output_tokens",
+        "cached_input_tokens": "cached_input_tokens",
+        "reasoning_output_tokens": "reasoning_tokens",
+    }
+    result = {
+        output: usage[source] for source, output in fields.items()
+        if type(usage.get(source)) is int and usage[source] >= 0
+    }
+    return result or None
 
 
 class CodexCLIProvider(_RetryingProvider):
@@ -1095,14 +1212,22 @@ class CodexCLIProvider(_RetryingProvider):
         return prompt, developer_instructions, images
 
     def complete(self, *, messages: list[dict[str, Any]], model: str, max_tokens: int, schema: dict[str, Any] | None = None, schema_name: str = "response", structured_output_mode: str = "auto", enable_thinking: bool = False, temperature: float = 0.0, top_p: float = 1.0, image_detail: str = "original", reasoning_effort: str | None = None) -> ProviderResponse:
-        del max_tokens, enable_thinking, temperature, top_p, image_detail
+        del enable_thinking, temperature, top_p, image_detail
         if structured_output_mode == "off":
             raise ProviderConfigurationError("Codex CLI provider requires structured output")
         if schema is None:
             raise ProviderConfigurationError("Codex CLI provider requires a JSON schema")
+        logging.info("codex request schema=%s model=%s requested_reasoning_effort=%s",
+                     schema_name, model, reasoning_effort if reasoning_effort is not None else "provider_default")
         started = time.monotonic()
         retry_count = 0
         last_failure: str | None = None
+        collect_usage = os.environ.get("AIFS_CODEX_JSON_USAGE") == "1"
+        attempt_usage: list[dict[str, int] | None] = []
+        context = _request_metrics_context.get() or {}
+        logger = logging.getLogger(f"aifsheavyrain.{context.get('init')}.{context.get('step')}")
+        if not logger.handlers:
+            logger = logging.getLogger()
         for attempt in range(self.max_retries + 1):
             with tempfile.TemporaryDirectory(prefix="aifs_codex_") as temp_name:
                 temp_dir = Path(temp_name)
@@ -1146,17 +1271,45 @@ class CodexCLIProvider(_RetryingProvider):
                     )
                 for image in images:
                     command.extend(["--image", str(image)])
+                if collect_usage:
+                    command.append("--json")
                 command.append("-")
+                stdin = prompt.encode("utf-8")
+                developer_bytes = len(developer_instructions.encode("utf-8")) if developer_instructions else 0
+                image_bytes = sum(path.stat().st_size for path in images)
+                attempt_started_utc = time.time()
+                attempt_started = time.monotonic()
+
+                def record_attempt(outcome: str, stdout: bytes | None = None) -> None:
+                    elapsed = time.monotonic() - attempt_started
+                    ended_utc = time.time()
+                    usage = _codex_jsonl_usage(stdout) if collect_usage else None
+                    attempt_usage.append(usage)
+                    logger.info(
+                        "codex attempt schema=%s model=%s requested_reasoning_effort=%s attempt=%s "
+                        "started_utc_epoch=%.3f ended_utc_epoch=%.3f subprocess_seconds=%.3f outcome=%s "
+                        "stdin_utf8_bytes=%s developer_utf8_bytes=%s images=%s image_bytes=%s "
+                        "requested_max_tokens=%s max_tokens_enforced=false request_id=%s "
+                        "usage_source=%s usage=%s",
+                        schema_name, model, reasoning_effort or "provider_default", attempt + 1,
+                        attempt_started_utc, ended_utc, elapsed, outcome,
+                        len(stdin), developer_bytes, len(images), image_bytes, max_tokens,
+                        context.get("request_id", "-"),
+                        "codex_cli_jsonl" if usage is not None else "unavailable",
+                        json.dumps(usage, separators=(",", ":")),
+                    )
+
                 try:
                     result = subprocess.run(
                         command,
-                        input=prompt.encode("utf-8"),
+                        input=stdin,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         timeout=self.timeout_seconds,
                         check=False,
                     )
                 except subprocess.TimeoutExpired as exc:
+                    record_attempt("timeout", exc.stdout)
                     last_failure = "timeout"
                     if attempt >= self.max_retries:
                         raise ProviderError("Codex CLI request timed out after retries") from exc
@@ -1171,8 +1324,10 @@ class CodexCLIProvider(_RetryingProvider):
                     retry_count += 1
                     continue
                 except OSError as exc:
+                    record_attempt("launch_error")
                     raise ProviderError(f"Codex CLI execution failed: {type(exc).__name__}") from exc
                 if result.returncode != 0:
+                    record_attempt("nonzero_exit", result.stdout)
                     stderr = result.stderr or b""
                     diagnostic_file = _persist_codex_failure_stderr(stderr, attempt=attempt)
                     last_failure = (
@@ -1195,21 +1350,24 @@ class CodexCLIProvider(_RetryingProvider):
                         continue
                     raise ProviderError(f"Codex CLI request failed after retries: {last_failure}")
                 if not output_path.is_file():
+                    record_attempt("missing_output", result.stdout)
                     raise ProviderError("Codex CLI completed without an output file")
                 content = output_path.read_text(encoding="utf-8").strip()
                 if not content:
+                    record_attempt("empty_output", result.stdout)
                     raise ProviderError("Codex CLI returned empty output")
+                record_attempt("output_file_received", result.stdout)
                 return ProviderResponse(
                     content=content,
                     model=model,
                     retry_count=retry_count,
                     elapsed_seconds=round(time.monotonic() - started, 3),
-                    usage=None,
+                    usage=attempt_usage[-1],
                     provider=self.provider_name,
                     api_family=self.api_family,
                     status="completed",
                     structured_output_used=True,
-                    attempt_usage=(None,) * (retry_count + 1),
+                    attempt_usage=tuple(attempt_usage),
                 )
         raise ProviderError(f"Codex CLI request failed after retry loop: {last_failure or 'unknown'}")
 
@@ -1493,7 +1651,10 @@ class OpenAICompatibleProvider(_RetryingProvider):
         self.endpoint_id = normalized_endpoint_id(self.base_url)
 
     def complete(self, *, messages: list[dict[str, Any]], model: str, max_tokens: int, schema: dict[str, Any] | None = None, schema_name: str = "response", structured_output_mode: str = "auto", enable_thinking: bool = False, temperature: float = 0.0, top_p: float = 1.0, image_detail: str = "original", reasoning_effort: str | None = None) -> ProviderResponse:
-        del enable_thinking, image_detail, reasoning_effort
+        del enable_thinking, image_detail
+        if reasoning_effort is not None:
+            logging.info("compatible request schema=%s model=%s configured_reasoning_effort=%s reasoning_effort_sent=false",
+                         schema_name, model, reasoning_effort)
         payload: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": int(max_tokens), "temperature": float(temperature), "top_p": float(top_p)}
         if schema is not None and structured_output_mode != "off":
             payload["response_format"] = {"type": "json_schema", "json_schema": {"name": schema_name, "schema": schema}}

@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import math
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -27,7 +27,11 @@ from func.shared.operational_regions import (
     pass1_operational_forecast_region_scope,
     selectable_pass1_regions,
 )
+from func.shared.pipeline_common import load_yaml_cached
 from func.shared.runtime_paths import logical_ref, runtime_path
+
+if TYPE_CHECKING:
+    from func.step05.diagnostics import AIFSFields
 
 
 SUPPORTED_PRODUCT_IDS = {
@@ -64,7 +68,7 @@ def _load_step05_layout(root: Path) -> dict[str, Any]:
             f"Step05 layout style is missing: {path}. Check daba/analysis/step05_render_styles.yaml.",
         )
     try:
-        value = yaml.safe_load(path.read_text(encoding="utf-8"))
+        value = load_yaml_cached(path)
     except (OSError, yaml.YAMLError) as exc:
         raise Step05RenderError("STYLE_LOAD_FAILED", f"Unable to read Step05 layout style {path}: {exc}") from exc
     if not isinstance(value, dict):
@@ -805,8 +809,7 @@ def _load_vector_fields(
     product: dict[str, Any],
     index: dict[tuple[str, int | None, int], Path],
     forecast_hour: int,
-    np: Any,
-    xr: Any,
+    field_loader,
 ) -> tuple[dict[str, Any], list[str]]:
     """Load a product's declared raw U/V vector inputs without altering Step02 loaders."""
     vector = product.get("vector_field")
@@ -825,7 +828,7 @@ def _load_vector_fields(
                 f"Required vector input {short_name or key} level={level} at F{forecast_hour:03d} is absent from local GRIB input.",
             )
         try:
-            component = aifs_data.open_field(source_path, short_name, level, np, xr)
+            component = field_loader(source_path, short_name, level)
         except Exception as exc:  # noqa: BLE001
             raise Step05RenderError("FIELD_LOAD_FAILED", f"Unable to load {short_name} level={level} at F{forecast_hour:03d}: {exc}") from exc
         _validate_2d_field(component)
@@ -839,8 +842,7 @@ def _load_raw_field(
     field_spec: dict[str, Any],
     index: dict[tuple[str, int | None, int], Path],
     forecast_hour: int,
-    np: Any,
-    xr: Any,
+    field_loader,
 ) -> tuple[Any, Path]:
     """Load one declared raw field without changing the existing Step02 loader."""
     short_name = str(field_spec.get("short_name") or "").strip()
@@ -850,7 +852,7 @@ def _load_raw_field(
     if not short_name or source_path is None:
         raise Step05RenderError("FEATURE_MISSING", f"Required raw field {short_name!r} level={level} is absent at F{forecast_hour:03d}.")
     try:
-        field = aifs_data.open_field(source_path, short_name, level, np, xr)
+        field = field_loader(source_path, short_name, level)
     except Exception as exc:  # noqa: BLE001
         raise Step05RenderError("FIELD_LOAD_FAILED", f"Unable to load raw field {short_name} level={level}: {exc}") from exc
     if str(field_spec.get("conversion") or "") == "geopotential_height_gpm":
@@ -1138,6 +1140,7 @@ def render_spatial_field_png(
     request: dict[str, Any],
     forecast_hour: int,
     output_path: Path,
+    prepared_fields: AIFSFields | None = None,
 ) -> dict[str, Any]:
     """Render one currently supported Step05 spatial-field product.
 
@@ -1180,29 +1183,46 @@ def render_spatial_field_png(
         product["style"].pop(key, None)
 
     raw_dir = runtime_path(root, "dain", init, "raw", "aifs")
-    if not raw_dir.is_dir() or not aifs_data.list_grib_files(raw_dir):
-        raise Step05RenderError(
-            "GRIB_INPUT_MISSING",
-            f"No AIFS GRIB input is available under {raw_dir}. Check dain/<init>/raw/aifs.",
-        )
-
-    try:
-        index, _raw_loader, np, xr = aifs_data.build_loaders(root, init, raw_dir)
-    except Exception as exc:  # noqa: BLE001
-        raise Step05RenderError("FIELD_LOAD_FAILED", f"Unable to index or open AIFS GRIB input: {exc}") from exc
+    if (
+        prepared_fields is not None
+        and prepared_fields.root == root
+        and prepared_fields.init == init
+        and prepared_fields.raw_dir == raw_dir
+    ):
+        index, np, xr = prepared_fields.index, prepared_fields.np_module, prepared_fields.xr
+        feature_specs = prepared_fields.feature_specs
+        field_loader = prepared_fields.raw_fields
+    else:
+        if not raw_dir.is_dir() or not aifs_data.list_grib_files(raw_dir):
+            raise Step05RenderError(
+                "GRIB_INPUT_MISSING",
+                f"No AIFS GRIB input is available under {raw_dir}. Check dain/<init>/raw/aifs.",
+            )
+        try:
+            index, _raw_loader, np, xr = aifs_data.build_loaders(root, init, raw_dir)
+        except Exception as exc:  # noqa: BLE001
+            raise Step05RenderError("FIELD_LOAD_FAILED", f"Unable to index or open AIFS GRIB input: {exc}") from exc
+        feature_specs = None
+        field_loader = lambda path, name, level: aifs_data.open_field(path, name, level, np, xr)
     if not index:
         raise Step05RenderError("GRIB_INPUT_MISSING", f"No usable AIFS GRIB fields were indexed from {raw_dir}.")
 
     plot_type = str(product.get("plot_type"))
     source_files: list[str] = []
     if plot_type in {"shaded_feature", "shaded_feature_plus_raw_vector"}:
-        specs = {spec.feature_id: spec for spec in aifs_data.load_feature_definitions(runtime_path(root, "daba", "ai_pass1", "feature_definitions.yaml"))}
+        if feature_specs is None:
+            feature_specs = {
+                spec.feature_id: spec
+                for spec in aifs_data.load_feature_definitions(
+                    runtime_path(root, "daba", "ai_pass1", "feature_definitions.yaml")
+                )
+            }
         feature_id = str(product.get("shaded_feature_id") or "")
-        spec = specs.get(feature_id)
+        spec = feature_specs.get(feature_id)
         if spec is None:
             raise Step05RenderError("FEATURE_MISSING", f"Required feature_id={feature_id!r} is not defined in feature_definitions.yaml.")
         try:
-            field, missing, source_files = aifs_data.build_feature_array(spec=spec, step=int(forecast_hour), index=index, np=np, xr=xr)
+            field, missing, source_files = aifs_data.build_feature_array(spec=spec, step=int(forecast_hour), index=index, np=np, xr=xr, field_loader=field_loader)
         except Exception as exc:  # noqa: BLE001
             raise Step05RenderError("FIELD_LOAD_FAILED", f"Unable to build feature {feature_id} at F{forecast_hour:03d}: {exc}") from exc
         if field is None:
@@ -1214,8 +1234,8 @@ def render_spatial_field_png(
         contour_spec = product.get("contour_field")
         if not isinstance(shaded_spec, dict) or not isinstance(contour_spec, dict):
             raise Step05RenderError("FEATURE_MISSING", f"{product_id} has no valid raw shaded/contour field declaration.")
-        field, shaded_source = _load_raw_field(field_spec=shaded_spec, index=index, forecast_hour=forecast_hour, np=np, xr=xr)
-        contour, contour_source = _load_raw_field(field_spec=contour_spec, index=index, forecast_hour=forecast_hour, np=np, xr=xr)
+        field, shaded_source = _load_raw_field(field_spec=shaded_spec, index=index, forecast_hour=forecast_hour, field_loader=field_loader)
+        contour, contour_source = _load_raw_field(field_spec=contour_spec, index=index, forecast_hour=forecast_hour, field_loader=field_loader)
         fields = {"shaded": field, "contour": contour}
         source_files = [str(shaded_source), str(contour_source)]
         feature_id = f"{shaded_spec.get('short_name')}@{shaded_spec.get('level')}"
@@ -1290,8 +1310,7 @@ def render_spatial_field_png(
             product=product,
             index=index,
             forecast_hour=forecast_hour,
-            np=np,
-            xr=xr,
+            field_loader=field_loader,
         )
         fields.update(vector_fields)
         source_files.extend(vector_sources)

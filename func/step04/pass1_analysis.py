@@ -1,7 +1,7 @@
 """Step step04 analysis responsibility; original function bodies preserved."""
 from __future__ import annotations
 from . import pass1_context as _step_context
-from func.shared.ai_provider import AntigravityTerminalError
+from func.shared.ai_provider import AntigravityTerminalError, complete_with_metrics
 from func.shared.synoptic_policy import synoptic_context_hours
 AIFS_NATIVE_SPATIAL_INTERVAL_DEGREES = getattr(_step_context, 'AIFS_NATIVE_SPATIAL_INTERVAL_DEGREES')
 CANDIDATE_DISCOVERY_RECONCILIATION_ASSET_LIMIT = getattr(_step_context, 'CANDIDATE_DISCOVERY_RECONCILIATION_ASSET_LIMIT')
@@ -164,7 +164,8 @@ class Pass1ProviderClient:
         )
         reasoning_effort = self.reasoning_efforts.get(reasoning_stage)
         try:
-            response: ProviderResponse = self.provider.complete(
+            response: ProviderResponse = complete_with_metrics(
+                self.provider,
                 messages=messages,
                 model=model,
                 max_tokens=max_tokens,
@@ -1249,8 +1250,7 @@ def build_candidate_plan_schema(final_schema: dict[str, Any]) -> dict[str, Any]:
     }
 
 # Original func/step04/pass1_engine.py:9966
-def _assert_no_private_paths(value: Any, *, label: str) -> None:
-    serialized = json.dumps(value, ensure_ascii=False)
+def _assert_no_private_paths(serialized: str, *, label: str) -> None:
     if "source_panels" in serialized or "absolute_path" in serialized:
         raise ValueError(f"{label} must not contain source panel paths")
     if re.search(r"(?:[A-Za-z]:[\\/]|file://|\\\\\\\\)", serialized, flags=re.IGNORECASE):
@@ -1315,7 +1315,8 @@ def build_candidate_discovery_messages(
             ]
         },
     }
-    _assert_no_private_paths(discovery_input, label="candidate discovery input")
+    serialized = json.dumps(discovery_input, ensure_ascii=False)
+    _assert_no_private_paths(serialized, label="candidate discovery input")
     return [
         {
             "role": "system",
@@ -1333,7 +1334,7 @@ def build_candidate_discovery_messages(
             "role": "user",
             "content": prompt_template.strip()
             + "\n\n## candidate discovery input\n"
-            + json.dumps(discovery_input, ensure_ascii=False),
+            + serialized,
         },
     ], discovery_input
 
@@ -1625,7 +1626,8 @@ def build_candidate_plan_messages(
         }
         if continuation_context is not None:
             compact_input["continuation_context"] = continuation_context
-        _assert_no_private_paths(compact_input, label=f"compact candidate plan input {candidate_id}")
+        serialized = json.dumps(compact_input, ensure_ascii=False)
+        _assert_no_private_paths(serialized, label=f"compact candidate plan input {candidate_id}")
         return [
             {
                 "role": "system",
@@ -1651,7 +1653,7 @@ def build_candidate_plan_messages(
                 "role": "user",
                 "content": prompt_template.strip()
                 + "\n\n## compact candidate planning input\n"
-                + json.dumps(compact_input, ensure_ascii=False),
+                + serialized,
             },
         ], compact_input
     plan_input = {
@@ -1678,7 +1680,8 @@ def build_candidate_plan_messages(
         "candidate_operational_region_overlap": candidate_operational_region_overlap,
         "available_verification_modes": candidate_available_verification_modes,
     }
-    _assert_no_private_paths(plan_input, label=f"candidate plan input {candidate_id}")
+    serialized = json.dumps(plan_input, ensure_ascii=False)
+    _assert_no_private_paths(serialized, label=f"candidate plan input {candidate_id}")
     return [
         {
             "role": "system",
@@ -1702,7 +1705,7 @@ def build_candidate_plan_messages(
             "role": "user",
             "content": prompt_template.strip()
             + "\n\n## per-candidate planning input\n"
-            + json.dumps(plan_input, ensure_ascii=False),
+            + serialized,
         },
     ], plan_input
 

@@ -92,7 +92,8 @@ def main(argv: list[str] | None = None) -> int:
             raw_field_keys=raw_index.keys(),
         )
         support_catalog["diagnostic_catalog_ref"] = rel(root, diagnostic_catalog_path)
-        support_catalog["diagnostic_catalog_sha256"] = sha256sum(diagnostic_catalog_path)
+        diagnostic_catalog_sha256 = sha256sum(diagnostic_catalog_path)
+        support_catalog["diagnostic_catalog_sha256"] = diagnostic_catalog_sha256
         generation_policy = policy.get("candidate_generation_policy") if isinstance(policy, dict) else None
         peak_policy = generation_policy.get("precipitation_peak_anchor") if isinstance(generation_policy, dict) else None
         minimum_peak_mm = (
@@ -104,8 +105,9 @@ def main(argv: list[str] | None = None) -> int:
             "regional_maximum_6h_mm": minimum_peak_mm
         }
         prompt_hashes = {key: sha256sum(resolve_logical_ref(root, value)) for key, value in refs.items()}
+        overview_sha256 = sha256sum(overview_path)
         package_fingerprint = canonical_hash({
-            "overview_sha256": sha256sum(overview_path),
+            "overview_sha256": overview_sha256,
             "attachments": attachments_manifest["attachments"],
             "batch_plan": batch_plan["batches"],
             "support_catalog": support_catalog,
@@ -118,12 +120,12 @@ def main(argv: list[str] | None = None) -> int:
         support_catalog["package_id"] = package_id
         request = {
             "schema_version": "1.0.0", "package_id": package_id, "init": args.init,
-            "overview_data_ref": rel(root, overview_path), "overview_data_sha256": sha256sum(overview_path),
+            "overview_data_ref": rel(root, overview_path), "overview_data_sha256": overview_sha256,
             "attachments": attachments_manifest["attachments"], "attachment_fingerprint": attachments_manifest["attachment_fingerprint"],
             "batch_plan": batch_plan, "support_catalog": support_catalog,
             "feature_catalog": overview["feature_catalog"], "operational_region_catalog": overview["operational_region_catalog"],
             "diagnostic_catalog_ref": rel(root, diagnostic_catalog_path),
-            "diagnostic_catalog_sha256": sha256sum(diagnostic_catalog_path),
+            "diagnostic_catalog_sha256": diagnostic_catalog_sha256,
             "prompt_refs": refs,
             "prompt_hashes": prompt_hashes,
         }

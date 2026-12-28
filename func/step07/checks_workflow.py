@@ -1,5 +1,12 @@
 """Step step07 workflow responsibility; original function bodies preserved."""
 from __future__ import annotations
+from dataclasses import dataclass
+from functools import wraps
+import os
+
+from func.shared.ai_provider import ai_request_context
+from func.shared.pipeline_common import write_json
+
 from . import checks_context as _step_context
 
 # Original func/step07/checks.py:711
@@ -9,6 +16,105 @@ def step07_minority_report_path(root: Path, init: str) -> Path:
 # Original func/step07/checks.py:1768
 def step07_output_path(root: Path, init: str) -> Path:
     return runtime_path(root, "daio", init, "step07", "pass2_check_results.json")
+
+def _exclusive_step07_writer(run):
+    @wraps(run)
+    def guarded(*, root, init, **kwargs):
+        lock_path = step07_output_path(root, init).with_name(".checkpoint-write.lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        # The OS releases the advisory lock after interruption. Keep the
+        # empty file so another process never opens a different lock inode.
+        with lock_path.open("a+b") as handle:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise Pass2PipelineError("STEP07_CHECKPOINT_LOCK_FAILED", "Unable to lock the Step07 writer for this init.") from exc
+            return run(root=root, init=init, **kwargs)
+    return guarded
+
+
+def _checkpoint_journal_path(root: Path, init: str) -> Path:
+    return step07_output_path(root, init).with_name(".checkpoint-pair.json")
+
+
+def _checkpoint_paths(root: Path, init: str) -> tuple[Path, Path]:
+    return step07_output_path(root, init), step07_minority_report_path(root, init)
+
+
+def _checkpoint_stage(path: Path) -> Path:
+    return path.with_name(f".{path.name}.pending")
+
+
+def _checkpoint_hash(path: Path) -> str | None:
+    return sha256sum(path) if path.is_file() else None
+
+
+def _finish_checkpoint_pair(root: Path, init: str, *, validate_recovery: bool) -> None:
+    """Roll forward one Step07 writer's interrupted pair using verified staged files."""
+    code = "STEP07_CHECKPOINT_RECOVERY_FAILED"
+    journal_path = _checkpoint_journal_path(root, init)
+    journal = load_json_object(journal_path, code=code)
+    records = journal.get("files")
+    paths = _checkpoint_paths(root, init)
+    if (
+        journal.get("version") != 1 or journal.get("init") != init
+        or not isinstance(records, dict) or set(records) != {path.name for path in paths}
+    ):
+        raise Pass2PipelineError(code, "Invalid Step07 checkpoint journal identity.")
+    sources = []
+    replacements = []
+    for path in paths:
+        record = records[path.name]
+        if not isinstance(record, dict) or set(record) != {"before", "after"}:
+            raise Pass2PipelineError(code, f"Invalid Step07 checkpoint record: {path.name}")
+        before, after = record["before"], record["after"]
+        if not isinstance(after, str) or not re.fullmatch(r"[0-9a-f]{64}", after) or (
+            before is not None and (not isinstance(before, str) or not re.fullmatch(r"[0-9a-f]{64}", before))
+        ):
+            raise Pass2PipelineError(code, f"Invalid Step07 checkpoint hash: {path.name}")
+        stage = _checkpoint_stage(path)
+        current = _checkpoint_hash(path)
+        if current == after:
+            sources.append(path)
+        elif current == before and _checkpoint_hash(stage) == after:
+            sources.append(stage)
+            replacements.append((stage, path))
+        else:
+            raise Pass2PipelineError(code, f"Missing, damaged or conflicting Step07 checkpoint file: {path.name}")
+    if validate_recovery:
+        document, report = (load_json_object(path, code=code) for path in sources)
+        validate_schema(root, CHECK_RESULTS_SCHEMA, document, code=code)
+        validate_schema(root, MINORITY_REPORT_SCHEMA, report, code=code)
+        if document["init"] != init:
+            raise Pass2PipelineError(code, "Step07 checkpoint result init does not match the journal.")
+        validate_step07_minority_report_consistency(document, report)
+    for stage, path in replacements:
+        stage.replace(path)
+    for path in paths:
+        _checkpoint_stage(path).unlink(missing_ok=True)
+    journal_path.unlink()
+
+
+def _write_checkpoint_pair(root: Path, init: str, document: dict[str, Any], report: dict[str, Any]) -> None:
+    validate_step07_minority_report_consistency(document, report)
+    paths = _checkpoint_paths(root, init)
+    records = {}
+    for path, value, schema in zip(paths, (document, report), (CHECK_RESULTS_SCHEMA, MINORITY_REPORT_SCHEMA), strict=True):
+        before = _checkpoint_hash(path)
+        stage = _checkpoint_stage(path)
+        write_validated_atomic(root, stage, value, schema_name=schema)
+        records[path.name] = {"before": before, "after": _checkpoint_hash(stage)}
+    write_json(_checkpoint_journal_path(root, init), {"version": 1, "init": init, "files": records})
+    _finish_checkpoint_pair(root, init, validate_recovery=False)
+
 
 # Original func/step07/checks.py:1772
 def load_step06_package(root: Path, init: str) -> dict[str, Any]:
@@ -23,6 +129,10 @@ def load_step06_package(root: Path, init: str) -> dict[str, Any]:
 # Original func/step07/checks.py:1782
 def load_step07_results(root: Path, init: str) -> dict[str, Any]:
     """Load the single validated Step07 checkpoint for Step08/09 consumers."""
+    if _checkpoint_journal_path(root, init).exists():
+        raise Pass2PipelineError(
+            "STEP07_CHECKPOINT_RECOVERY_REQUIRED", "Step07 checkpoint pair is pending. Resume Step07 before using its results.",
+        )
     value = load_json_object(step07_output_path(root, init), code="STEP07_RESULTS_MISSING")
     validate_schema(root, CHECK_RESULTS_SCHEMA, value)
     return value
@@ -851,10 +961,24 @@ def _bundle_result_values(
         values[(str(group_value["candidate_id"]), str(check["check_id"]))] = value
     return values
 
-# Original func/step07/checks.py:5964
-def dry_run_summary(package: dict[str, Any], *, candidate_id: str | None, config: dict[str, str], root: Path) -> dict[str, Any]:
-    prompt_hash = template_text_and_hash(root, CHECK_PROMPT)[1]
+@dataclass(frozen=True)
+class PreparedStep07Summary:
+    """Inputs and fingerprints from the same Step07 invocation."""
+    root: Path
+    init: str
+    package: dict[str, Any]
+    config: dict[str, str]
+    prompt_text: str
+    prompt_hash: str
+    schema_hash: str
+    fingerprints: dict[tuple[str, str], str]
+    summary: dict[str, Any]
+
+
+def prepare_step07_summary(package: dict[str, Any], *, candidate_id: str | None, config: dict[str, str], root: Path) -> PreparedStep07Summary:
+    prompt_text, prompt_hash = template_text_and_hash(root, CHECK_PROMPT)
     schema_hash = sha256sum(runtime_path(root, "prompts", "schemas", CHECK_RESPONSE_SCHEMA))
+    fingerprints: dict[tuple[str, str], str] = {}
     checks: list[dict[str, Any]] = []
     bundles: dict[tuple[str, str], dict[str, Any]] = {}
     for group in active_candidate_groups(package, candidate_id):
@@ -866,6 +990,7 @@ def dry_run_summary(package: dict[str, Any], *, candidate_id: str | None, config
             if specification is None:
                 raise Pass2PipelineError("VARIABLE_CHECKS_INVALID", f"{group.get('candidate_id')} has no Step04 definition for {check.get('check_id')}.")
             fingerprint = _check_fingerprint(root, group, check, specification, entries, config, prompt_hash, schema_hash)
+            fingerprints[(str(group["candidate_id"]), str(check["check_id"]))] = fingerprint
             checks.append({"candidate_id": group["candidate_id"], "check_id": check["check_id"], "request_ids": check["request_ids"], "evidence_complete": check["evidence_complete"], "evidence_status": check["evidence_status"], "check_scope": check.get("check_scope"), "missing_signal_components": check.get("missing_signal_components", []), "bundle_id": check["bundle_id"], "fingerprint": fingerprint, "cross_section_context": check.get("cross_section_context"), "time_height_context": check.get("time_height_context"), "temporal_precipitation_primary_feature": requires_temporal_precipitation_increment_claim(specification)})
             if check["available_request_ids"] and not check.get("missing_signal_components"):
                 key = (str(group["candidate_id"]), str(check["bundle_id"]))
@@ -875,12 +1000,19 @@ def dry_run_summary(package: dict[str, Any], *, candidate_id: str | None, config
                 bundle["png_count"] = sum(len(entry["step05"].get("generated_images", [])) for entry in available_entries)
                 bundle["quantitative_request_count"] = sum(1 for entry in available_entries if entry["request"].get("data_type") == "quantitative_excerpt")
     validate_schema(root, CHECK_RESULTS_SCHEMA, {"schema_version": CHECK_RESULTS_VERSION, "init": package["init"], "results": []})
-    return {"checks": checks, "bundles": list(bundles.values()), "expected_api_calls": len(bundles) * ENSEMBLE_MEMBER_COUNT, "output_schema_valid": True}
+    summary = {"checks": checks, "bundles": list(bundles.values()), "expected_api_calls": len(bundles) * ENSEMBLE_MEMBER_COUNT, "output_schema_valid": True}
+    return PreparedStep07Summary(root, package["init"], package, dict(config), prompt_text, prompt_hash, schema_hash, fingerprints, summary)
+
+
+def dry_run_summary(package: dict[str, Any], *, candidate_id: str | None, config: dict[str, str], root: Path) -> dict[str, Any]:
+    return prepare_step07_summary(package, candidate_id=candidate_id, config=config, root=root).summary
 
 # Original func/step07/checks.py:5990
+@_exclusive_step07_writer
 def run_step07(
     *, root: Path, init: str, package: dict[str, Any], config: dict[str, str], provider: AIProvider | None,
     candidate_id: str | None = None, overwrite: bool = False,
+    prepared_summary: PreparedStep07Summary | None = None,
     on_grounding_retry: Callable[[str, str, str, int], None] | None = None,
     on_quantitative_selector_dedup: Callable[[str, str, str, int], None] | None = None,
     on_quantitative_relation_selector_autofix: Callable[[str, str, str, int], None] | None = None,
@@ -890,8 +1022,20 @@ def run_step07(
 ) -> dict[str, Any]:
     """Run/reuse checks and atomically checkpoint after every successful bundle."""
     output_path = step07_output_path(root, init)
-    prompt_text, prompt_hash = template_text_and_hash(root, CHECK_PROMPT)
-    schema_hash = sha256sum(runtime_path(root, "prompts", "schemas", CHECK_RESPONSE_SCHEMA))
+    prepared_fingerprints: dict[tuple[str, str], str] = {}
+    if (
+        prepared_summary is not None
+        and prepared_summary.root == root
+        and prepared_summary.init == init
+        and prepared_summary.package is package
+        and prepared_summary.config == config
+    ):
+        prompt_text, prompt_hash = prepared_summary.prompt_text, prepared_summary.prompt_hash
+        schema_hash = prepared_summary.schema_hash
+        prepared_fingerprints = prepared_summary.fingerprints
+    else:
+        prompt_text, prompt_hash = template_text_and_hash(root, CHECK_PROMPT)
+        schema_hash = sha256sum(runtime_path(root, "prompts", "schemas", CHECK_RESPONSE_SCHEMA))
     metadata = _provider_metadata(config, prompt_hash, schema_hash)
     active: dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], str]] = {}
     specifications_by_candidate: dict[str, dict[str, dict[str, Any]]] = {}
@@ -915,7 +1059,13 @@ def run_step07(
                     "Step04 확인 항목 자연어가 새 한글 기준을 충족하지 않습니다. Step04부터 다시 생성해야 합니다. "
                     + "; ".join(source_language_errors[:8]),
                 )
-            active[(str(group["candidate_id"]), str(check["check_id"]))] = (group, check, entries, _check_fingerprint(root, group, check, specification, entries, config, prompt_hash, schema_hash))
+            key = (str(group["candidate_id"]), str(check["check_id"]))
+            fingerprint = prepared_fingerprints.get(key)
+            if fingerprint is None:
+                fingerprint = _check_fingerprint(root, group, check, specification, entries, config, prompt_hash, schema_hash)
+            active[key] = (group, check, entries, fingerprint)
+    if _checkpoint_journal_path(root, init).exists():
+        _finish_checkpoint_pair(root, init, validate_recovery=True)
     existing_on_disk = load_json_object(output_path, code="STEP07_RESULT_INVALID") if output_path.is_file() else None
     if candidate_id is not None and (
         not isinstance(existing_on_disk, dict)
@@ -961,6 +1111,31 @@ def run_step07(
         }
     else:
         validate_schema(root, MINORITY_REPORT_SCHEMA, report_existing, code="STEP07_MINORITY_REPORT_INVALID")
+    legacy_bundles: set[tuple[str, str]] = set()
+    if existing is existing_on_disk and existing.get("schema_version") == CHECK_RESULTS_VERSION:
+        expected = {
+            key for key, value in old.items()
+            if value.get("ensemble_consensus", {}).get("mode") == "llm_ensemble"
+            and value["ensemble_consensus"].get("disagreement_dimensions")
+        }
+        reported = {(str(row["candidate_id"]), str(row["check_id"])) for row in report_existing["entries"]}
+        missing = expected - reported
+        # When only entries are missing, validate the complete surviving records
+        # before identifying their affected bundles. Unknown scope fails closed.
+        if missing and reported <= expected and all(key in active and key[0] in selected_candidate_ids for key in missing):
+            validate_step07_minority_report_consistency(
+                {**existing, "results": [row for key, row in old.items() if key not in missing]}, report_existing,
+            )
+            legacy_bundles = {(key[0], str(active[key][1]["bundle_id"])) for key in missing}
+            if any(
+                not active[key][1]["available_request_ids"] or active[key][1].get("missing_signal_components")
+                for key in missing
+            ):
+                raise Pass2PipelineError("STEP07_CHECKPOINT_RECOVERY_FAILED", "Legacy minority report is missing and its bundle evidence is unavailable.")
+            print(f"STEP07_LEGACY_CHECKPOINT_REPLAY bundles={sorted(legacy_bundles)}")
+        else:
+            validate_step07_minority_report_consistency(existing, report_existing)
+
     minority_entries: dict[tuple[str, str], dict[str, Any]] = {
         (str(item.get("candidate_id")), str(item.get("check_id"))): item
         for item in report_existing.get("entries", [])
@@ -968,22 +1143,15 @@ def run_step07(
         and (str(item.get("candidate_id")), str(item.get("check_id"))) in active
     }
 
-    def commit_minority_report() -> dict[str, Any]:
-        report = {
+    def minority_document() -> dict[str, Any]:
+        return {
             "schema_version": MINORITY_REPORT_VERSION,
             "init": init,
             "ensemble_contract_version": ENSEMBLE_CONTRACT_VERSION,
             "member_count": ENSEMBLE_MEMBER_COUNT,
             "entries": [minority_entries[key] for key in sorted(minority_entries) if key in current],
         }
-        step07_document = {
-            "schema_version": CHECK_RESULTS_VERSION,
-            "init": init,
-            "results": [current[key] for key in sorted(current)],
-        }
-        validate_step07_minority_report_consistency(step07_document, report)
-        write_validated_atomic(root, report_path, report, schema_name=MINORITY_REPORT_SCHEMA)
-        return report
+
     # Drop only no-longer-active checks. A selected-candidate run must preserve
     # reusable results belonging to other active candidates.
     current: dict[tuple[str, str], dict[str, Any]] = {
@@ -995,7 +1163,8 @@ def run_step07(
         group, check, entries, fingerprint = values
         if key[0] not in selected_candidate_ids:
             continue
-        previous = old.get(key)
+        bundle = (key[0], str(check["bundle_id"]))
+        previous = None if bundle in legacy_bundles else old.get(key)
         previous_language_valid = (
             isinstance(previous, dict)
             and not validate_step07_result_narrative(previous)
@@ -1051,8 +1220,14 @@ def run_step07(
             current[key] = _insufficient_result(key[0], check, specification, fingerprint, metadata)
         else:
             pending_by_bundle.setdefault((key[0], str(check["bundle_id"])), []).append(values)
+    last_checkpoint: tuple[dict[str, Any], dict[str, Any]] | None = None
+
     def commit() -> dict[str, Any]:
+        nonlocal last_checkpoint
         document = {"schema_version": CHECK_RESULTS_VERSION, "init": init, "results": [current[key] for key in sorted(current)]}
+        report = minority_document()
+        if last_checkpoint == (document, report) and output_path.is_file() and report_path.is_file():
+            return document
         for key, value in current.items():
             group, check, entries, _fingerprint = active[key]
             specification = specifications_by_candidate[str(group["candidate_id"])][str(check["check_id"])]
@@ -1060,25 +1235,41 @@ def run_step07(
             validate_spatial_localization_contract(root, group, specification, value)
             validate_precipitation_motion_contract(root, group, specification, value)
             validate_step07_ensemble_consensus(value)
-        write_validated_atomic(root, output_path, document, schema_name=CHECK_RESULTS_SCHEMA)
+        _write_checkpoint_pair(root, init, document, report)
+        last_checkpoint = (document, report)
         return document
-    if current:
+    if current and not legacy_bundles:
         commit()
-        commit_minority_report()
-    for (_candidate, _bundle), rows in sorted(pending_by_bundle.items()):
+    # For a legacy torn pair, leave the original files intact until all
+    # identified bundles have been recovered. Normal journaled commits are
+    # still made after every independently completed bundle.
+    for (_candidate, _bundle), rows in sorted(
+        pending_by_bundle.items(), key=lambda item: (item[0] not in legacy_bundles, item[0]),
+    ):
         if provider is None:
             raise Pass2PipelineError("PROVIDER_REQUIRED", "Step07 requires a provider when complete evidence is pending.")
         group = rows[0][0]
         checks = [row[1] for row in rows]
         entries_by_id = _entry_index(group)
         available_request_ids = rows[0][1]["available_request_ids"]
+        bundle_messages: list[dict[str, Any]] | None = None
+
         def execute_ensemble_member(member_index: int) -> dict[tuple[str, str], dict[str, Any]]:
+            nonlocal bundle_messages
             print(
                 f"STEP07_ENSEMBLE_MEMBER_START candidate={_candidate} bundle={_bundle} "
                 f"member={member_index}/{ENSEMBLE_MEMBER_COUNT}"
             )
-            messages = _bundle_messages(root, init, group, checks, [entries_by_id[item] for item in available_request_ids], prompt_text)
-            response = _call_bundle(provider, root, messages, config)
+            if bundle_messages is None:
+                bundle_messages = _bundle_messages(
+                    root, init, group, checks, [entries_by_id[item] for item in available_request_ids], prompt_text,
+                )
+            # Keep provider requests independent while sharing immutable image strings.
+            with ai_request_context(
+                init, "step07", stage="independent_reading", candidate_id=_candidate,
+                bundle_id=_bundle, member=member_index, check_ids=[row["check_id"] for row in checks],
+            ):
+                response = _call_bundle(provider, root, copy.deepcopy(bundle_messages), config)
             direction_fixes = normalize_step07_response_directions(response)
             if direction_fixes:
                 print(
@@ -1298,8 +1489,7 @@ def run_step07(
                 fresh_report_entries[result_key] = report_entry
         minority_entries.update(fresh_report_entries)
         current.update(consensus_values)
-        commit()
-        commit_minority_report()
-    final_document = commit()
-    commit_minority_report()
-    return final_document
+        legacy_bundles.discard((_candidate, _bundle))
+        if not legacy_bundles:
+            commit()
+    return commit()

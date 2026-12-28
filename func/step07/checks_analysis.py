@@ -1,6 +1,7 @@
 """Step step07 analysis responsibility; original function bodies preserved."""
 from __future__ import annotations
 from . import checks_context as _step_context
+from func.shared.ai_provider import ai_request_context, complete_with_metrics
 from func.shared.diagnostic_contracts import physical_evidence_semantics
 
 # Original func/step07/checks.py:195
@@ -1249,15 +1250,16 @@ def _bundle_messages(
                     metadata["native_patch"] = patch
                     sent_patches.add(key)
             parts.append({"type": "text", "text": json.dumps({"image_metadata": metadata}, ensure_ascii=False, separators=(",", ":"))})
-            parts.append({"type": "image_url", "image_url": image_data_url(resolve_logical_ref(root, image["path"]))})
+            image_path = resolve_logical_ref(root, image["path"])
+            parts.append({"type": "image_url", "image_url": image_data_url(image_path, expected_sha256=image.get("sha256"))})
     return [{"role": "system", "content": prompt_text}, {"role": "user", "content": parts}]
 
 # Original func/step07/checks.py:4021
 def _call_bundle(provider: AIProvider, root: Path, messages: list[dict[str, Any]], config: dict[str, str]) -> dict[str, Any]:
     canonical = load_schema(root, CHECK_RESPONSE_SCHEMA)
     schema = build_openai_transport_schema(canonical) if provider.api_family == "responses" else canonical
-    response = provider.complete(
-        messages=messages, model=config["model"], max_tokens=8000, schema=schema, schema_name="AIFSPass2CheckAssessment",
+    response = complete_with_metrics(
+        provider, messages=messages, model=config["model"], max_tokens=8000, schema=schema, schema_name="AIFSPass2CheckAssessment",
         structured_output_mode="auto", image_detail=config["image_detail"], reasoning_effort=config["reasoning_effort"],
     )
     return _decode_validate_checks_provider_response(root, response, canonical, provider.api_family)
@@ -1345,7 +1347,11 @@ def _regenerate_step07_assessment_units(
             root, init, group, [check], available_entries, prompt_text,
             grounding_retry_context=retry_context,
         )
-        regenerated = _call_bundle(provider, root, messages, config)
+        with ai_request_context(
+            init, "step07", stage="check_regeneration", candidate_id=group["candidate_id"],
+            check_ids=[check_id], reason_code=error.code,
+        ):
+            regenerated = _call_bundle(provider, root, messages, config)
         assessments = regenerated.get("assessments")
         if not isinstance(assessments, list) or len(assessments) != 1 or not isinstance(assessments[0], dict):
             raise Pass2PipelineError(
@@ -1594,8 +1600,8 @@ def _rewrite_step07_narrative(
                 ),
             },
         ]
-        provider_response = provider.complete(
-            messages=messages,
+        provider_response = complete_with_metrics(
+            provider, messages=messages,
             model=config["model"],
             max_tokens=4000,
             schema=schema,

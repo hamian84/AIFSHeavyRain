@@ -367,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
     overview_manifest: dict[str, Any] | None = None
     if full_status_run and not counts["failed"]:
         try:
-            overview_manifest = build_step05_candidate_overviews(root=root, init=args.init)
+            overview_manifest = build_step05_candidate_overviews(root=root, init=args.init, fields=fields)
             print(
                 "STEP05 CANDIDATE OVERVIEW SUMMARY\n"
                 f"  assets: {int(overview_manifest.get('asset_count', 0))}\n"
@@ -377,6 +377,12 @@ def main(argv: list[str] | None = None) -> int:
             counts["failed"] += 1
             print(f"ERROR [{exc.code}] step05_candidate_overview: {exc}", file=sys.stderr)
             logger.error("step05_candidate_overview status=failed error_code=%s error_message=%s", exc.code, exc)
+    if fields is not None:
+        cache = fields.raw_fields
+        logger.info(
+            "STEP05_GRIB_METRICS init=%s decode_attempts=%s cache_hits=%s cache_misses=%s cache_peak_bytes=%s",
+            args.init, cache.misses, cache.hits, cache.misses, cache.peak_bytes,
+        )
     exit_code = 2 if counts["failed"] else 0
     logger.info(
         "summary total_requests=%s success=%s failed=%s unsupported=0 invalid=0 "

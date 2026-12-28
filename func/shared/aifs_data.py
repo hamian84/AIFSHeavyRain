@@ -10,6 +10,9 @@ from func.step02 import aifs_feature_engine as engine
 from func.shared.runtime_paths import runtime_path
 
 
+RawFieldCache = engine.RawFieldCache
+
+
 RAW_EXTENSIONS = {".grib", ".grib2", ".grb", ".grb2"}
 
 
@@ -46,8 +49,8 @@ def load_feature_definitions(path: Path):
     return engine.load_feature_definitions(path)
 
 
-def build_feature_array(*, spec: Any, step: int, index: Any, np: Any, xr: Any):
-    return engine.build_feature_array(spec=spec, step=step, index=index, np=np, xr=xr)
+def build_feature_array(*, spec: Any, step: int, index: Any, np: Any, xr: Any, field_loader=None):
+    return engine.build_feature_array(spec=spec, step=step, index=index, np=np, xr=xr, field_loader=field_loader)
 
 
 def build_loaders(root: Path, init: str, raw_dir: Path):

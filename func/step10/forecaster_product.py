@@ -444,13 +444,12 @@ def _index_step07_results(step07: dict[str, Any], active_ids: set[str]) -> dict[
     return indexed
 
 
-def _excluded_independent_roles(root: Path, init: str) -> dict[str, dict[str, set[str]]]:
+def _excluded_independent_roles(
+    groups_by_id: dict[str, dict[str, Any]], results_by_candidate: dict[str, dict[str, dict[str, Any]]],
+) -> dict[str, dict[str, set[str]]]:
     """Return excluded independent roles with their actual Step07 reason codes."""
-    package = load_step06_package(root, init)
-    groups = active_candidate_groups(package)
-    active_ids = {str(group["candidate_id"]) for group in groups}
-    step07 = load_step07_results(root, init)
-    results_by_candidate = _index_step07_results(step07, active_ids)
+    active_ids = set(groups_by_id)
+    groups = groups_by_id.values()
     excluded: dict[str, dict[str, set[str]]] = {candidate_id: {} for candidate_id in active_ids}
     for group in groups:
         candidate_id = str(group["candidate_id"])
@@ -480,7 +479,9 @@ def _excluded_independent_roles(root: Path, init: str) -> dict[str, dict[str, se
     return excluded
 
 
-def _related_multivariable_role_assessments(root: Path, init: str) -> dict[str, dict[str, list[dict[str, str]]]]:
+def _related_multivariable_role_assessments(
+    groups_by_id: dict[str, dict[str, Any]], results_by_candidate: dict[str, dict[str, dict[str, Any]]],
+) -> dict[str, dict[str, list[dict[str, str]]]]:
     """Collect usable Step07 multivariable assessments for signal-chain context.
 
     These checks are presentation-only supplemental context. They may exist even
@@ -488,11 +489,8 @@ def _related_multivariable_role_assessments(root: Path, init: str) -> dict[str, 
     the signal chain can show `관련 근거 부분 확인` instead of incorrectly
     reporting `개별 판독 없음`. They never change Step08/09 decisions.
     """
-    package = load_step06_package(root, init)
-    groups = active_candidate_groups(package)
-    active_ids = {str(group["candidate_id"]) for group in groups}
-    step07 = load_step07_results(root, init)
-    results_by_candidate = _index_step07_results(step07, active_ids)
+    active_ids = set(groups_by_id)
+    groups = groups_by_id.values()
     supported_roles = {
         "direct_precipitation",
         "moisture_supply",
@@ -786,6 +784,58 @@ def _request_entries(group: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return entries
 
 
+def _resolve_image_evidence_ref(
+    root: Path, ref: dict[str, Any], entries: dict[str, dict[str, Any]], *, origin: str, reference_label: str,
+) -> list[dict[str, Any]]:
+    """Resolve image provenance and forecast-hour matching for both finding sources."""
+    request_id = ref.get("request_id")
+    diagnostic = ref.get("physical_diagnostic")
+    reference_hour = ref.get("forecast_hour")
+    if not isinstance(request_id, str) or not isinstance(diagnostic, str) or not diagnostic:
+        raise Pass2PipelineError("EVIDENCE_REF_INVALID", f"{reference_label} evidence reference is invalid.")
+    if reference_hour is not None and (isinstance(reference_hour, bool) or not isinstance(reference_hour, int) or reference_hour < 0):
+        raise Pass2PipelineError("EVIDENCE_REF_INVALID", f"{reference_label} evidence reference has invalid forecast_hour.")
+    entry = entries.get(request_id)
+    if entry is None:
+        raise Pass2PipelineError("STEP05_IMAGE_UNRESOLVED", f"{reference_label} reference request is unresolved: {request_id}.")
+    step05 = entry.get("step05")
+    value = step05.get("result") if isinstance(step05, dict) else None
+    # Step06 keeps artifact identity (including multi-time request hours
+    # and SHA-256) at step05.generated_images.  The diagnostic result
+    # also lists images, but it intentionally lacks that provenance.
+    images = step05.get("generated_images") if isinstance(step05, dict) else None
+    if not isinstance(images, list):
+        images = value.get("generated_images") if isinstance(value, dict) else None
+    if not isinstance(images, list):
+        raise Pass2PipelineError("STEP05_IMAGE_UNRESOLVED", f"{reference_label} reference has no Step05 generated_images: {request_id}.")
+    candidates: list[dict[str, Any]] = []
+    for image in images:
+        if not isinstance(image, dict) or image.get("physical_diagnostic") != diagnostic:
+            continue
+        source_hour = image.get("forecast_hour")
+        request_hours = [hour for hour in image.get("request_forecast_hours", []) if isinstance(hour, int) and not isinstance(hour, bool)] if isinstance(image.get("request_forecast_hours"), list) else []
+        is_match = source_hour is None if reference_hour is None else source_hour == reference_hour or (source_hour is None and reference_hour in request_hours)
+        if not is_match:
+            continue
+        hours = _ordered_unique(([reference_hour] if isinstance(reference_hour, int) else []) + ([source_hour] if isinstance(source_hour, int) else []) + request_hours)
+        candidates.append({
+            "request_id": request_id,
+            "physical_diagnostic": diagnostic,
+            "forecast_hour": reference_hour,
+            "source_forecast_hour": source_hour,
+            "request_forecast_hours": request_hours,
+            "source_path": _source_path(root, image.get("path")),
+            "source_identity": str(image.get("path")),
+            "source_sha256": image.get("sha256"),
+            "hours": [int(hour) for hour in hours],
+            "origin": origin,
+        })
+    if not candidates:
+        reference = "Image evidence reference" if reference_label == "Image" else f"{reference_label} reference"
+        raise Pass2PipelineError("STEP05_IMAGE_UNRESOLVED", f"{reference} does not resolve to Step05 artifact: {request_id}/{diagnostic}/{reference_hour}.")
+    return candidates
+
+
 def _image_candidates(root: Path, result: dict[str, Any], entries: dict[str, dict[str, Any]], field: str) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
     origin = "finding" if field == "findings" else "contradictory"
@@ -793,51 +843,9 @@ def _image_candidates(root: Path, result: dict[str, Any], entries: dict[str, dic
         for ref in finding["evidence_refs"]:
             if not isinstance(ref, dict) or ref.get("evidence_type") != "image":
                 continue
-            request_id = ref.get("request_id")
-            diagnostic = ref.get("physical_diagnostic")
-            reference_hour = ref.get("forecast_hour")
-            if not isinstance(request_id, str) or not isinstance(diagnostic, str) or not diagnostic:
-                raise Pass2PipelineError("EVIDENCE_REF_INVALID", "Image evidence reference is invalid.")
-            if reference_hour is not None and (isinstance(reference_hour, bool) or not isinstance(reference_hour, int) or reference_hour < 0):
-                raise Pass2PipelineError("EVIDENCE_REF_INVALID", "Image evidence reference has invalid forecast_hour.")
-            entry = entries.get(request_id)
-            if entry is None:
-                raise Pass2PipelineError("STEP05_IMAGE_UNRESOLVED", f"Image reference request is unresolved: {request_id}.")
-            step05 = entry.get("step05")
-            value = step05.get("result") if isinstance(step05, dict) else None
-            # Step06 keeps artifact identity (including multi-time request hours
-            # and SHA-256) at step05.generated_images.  The diagnostic result
-            # also lists images, but it intentionally lacks that provenance.
-            images = step05.get("generated_images") if isinstance(step05, dict) else None
-            if not isinstance(images, list):
-                images = value.get("generated_images") if isinstance(value, dict) else None
-            if not isinstance(images, list):
-                raise Pass2PipelineError("STEP05_IMAGE_UNRESOLVED", f"Image reference has no Step05 generated_images: {request_id}.")
-            matched = False
-            for image in images:
-                if not isinstance(image, dict) or image.get("physical_diagnostic") != diagnostic:
-                    continue
-                source_hour = image.get("forecast_hour")
-                request_hours = [hour for hour in image.get("request_forecast_hours", []) if isinstance(hour, int) and not isinstance(hour, bool)] if isinstance(image.get("request_forecast_hours"), list) else []
-                is_match = source_hour is None if reference_hour is None else source_hour == reference_hour or (source_hour is None and reference_hour in request_hours)
-                if not is_match:
-                    continue
-                matched = True
-                hours = _ordered_unique(([reference_hour] if isinstance(reference_hour, int) else []) + ([source_hour] if isinstance(source_hour, int) else []) + request_hours)
-                candidates.append({
-                    "request_id": request_id,
-                    "physical_diagnostic": diagnostic,
-                    "forecast_hour": reference_hour,
-                    "source_forecast_hour": source_hour,
-                    "request_forecast_hours": request_hours,
-                    "source_path": _source_path(root, image.get("path")),
-                    "source_identity": str(image.get("path")),
-                    "source_sha256": image.get("sha256"),
-                    "hours": [int(hour) for hour in hours],
-                    "origin": origin,
-                })
-            if not matched:
-                raise Pass2PipelineError("STEP05_IMAGE_UNRESOLVED", f"Image evidence reference does not resolve to Step05 artifact: {request_id}/{diagnostic}/{reference_hour}.")
+            candidates.extend(_resolve_image_evidence_ref(
+                root, ref, entries, origin=origin, reference_label="Image",
+            ))
     return candidates
 
 
@@ -1208,6 +1216,7 @@ def _decision_meanings_for_check(signal: dict[str, Any], check_id: str) -> list[
 def _publication_check_ids(
     signal: dict[str, Any], question_answers: list[dict[str, Any]] | None = None,
     synoptic_ids: list[str] | tuple[str, ...] = (),
+    *, allow_empty: bool = False,
 ) -> list[str]:
     values: list[Any] = list(_require_list(signal.get("signal_evidence_check_ids"), code="PUBLICATION_CHECK_INVALID", message="signal_evidence_check_ids must be an array."))
     evidence = _require_list(signal.get("validated_precursor_evidence"), code="PUBLICATION_CHECK_INVALID", message="validated_precursor_evidence must be an array.")
@@ -1225,7 +1234,7 @@ def _publication_check_ids(
         values.extend(answer["evidence_check_ids"])
     values.extend(synoptic_ids)
     result = _ordered_unique(values)
-    if not result:
+    if not result and not allow_empty:
         raise Pass2PipelineError("PUBLICATION_CHECK_INVALID", "Surface candidate has no publication checks.")
     return result
 
@@ -1277,7 +1286,7 @@ def _related_non_surface_asset_ids(
 ) -> list[str]:
     """Return up to ``limit`` representative Step05 image assets for a non-surfaced candidate."""
     asset_ids: list[str] = []
-    for check_id in _publication_check_ids(signal):
+    for check_id in _publication_check_ids(signal, allow_empty=True):
         result = step07_checks.get(check_id)
         if not isinstance(result, dict):
             continue
@@ -1312,48 +1321,9 @@ def _image_candidates_from_rows(
         for ref in evidence_refs:
             if not isinstance(ref, dict) or ref.get("evidence_type") != "image":
                 continue
-            request_id = ref.get("request_id")
-            diagnostic = ref.get("physical_diagnostic")
-            reference_hour = ref.get("forecast_hour")
-            if not isinstance(request_id, str) or not isinstance(diagnostic, str) or not diagnostic:
-                raise Pass2PipelineError("EVIDENCE_REF_INVALID", "Minority-report image evidence reference is invalid.")
-            if reference_hour is not None and (isinstance(reference_hour, bool) or not isinstance(reference_hour, int) or reference_hour < 0):
-                raise Pass2PipelineError("EVIDENCE_REF_INVALID", "Minority-report image evidence reference has invalid forecast_hour.")
-            entry = entries.get(request_id)
-            if entry is None:
-                raise Pass2PipelineError("STEP05_IMAGE_UNRESOLVED", f"Minority-report image reference request is unresolved: {request_id}.")
-            step05 = entry.get("step05")
-            value = step05.get("result") if isinstance(step05, dict) else None
-            images = step05.get("generated_images") if isinstance(step05, dict) else None
-            if not isinstance(images, list):
-                images = value.get("generated_images") if isinstance(value, dict) else None
-            if not isinstance(images, list):
-                raise Pass2PipelineError("STEP05_IMAGE_UNRESOLVED", f"Minority-report image reference has no Step05 generated_images: {request_id}.")
-            matched = False
-            for image in images:
-                if not isinstance(image, dict) or image.get("physical_diagnostic") != diagnostic:
-                    continue
-                source_hour = image.get("forecast_hour")
-                request_hours = [hour for hour in image.get("request_forecast_hours", []) if isinstance(hour, int) and not isinstance(hour, bool)] if isinstance(image.get("request_forecast_hours"), list) else []
-                is_match = source_hour is None if reference_hour is None else source_hour == reference_hour or (source_hour is None and reference_hour in request_hours)
-                if not is_match:
-                    continue
-                matched = True
-                hours = _ordered_unique(([reference_hour] if isinstance(reference_hour, int) else []) + ([source_hour] if isinstance(source_hour, int) else []) + request_hours)
-                candidates.append({
-                    "request_id": request_id,
-                    "physical_diagnostic": diagnostic,
-                    "forecast_hour": reference_hour,
-                    "source_forecast_hour": source_hour,
-                    "request_forecast_hours": request_hours,
-                    "source_path": _source_path(root, image.get("path")),
-                    "source_identity": str(image.get("path")),
-                    "source_sha256": image.get("sha256"),
-                    "hours": [int(hour) for hour in hours],
-                    "origin": origin,
-                })
-            if not matched:
-                raise Pass2PipelineError("STEP05_IMAGE_UNRESOLVED", f"Minority-report image reference does not resolve to Step05 artifact: {request_id}/{diagnostic}/{reference_hour}.")
+            candidates.extend(_resolve_image_evidence_ref(
+                root, ref, entries, origin=origin, reference_label="Minority-report image",
+            ))
     return candidates
 
 
@@ -3804,16 +3774,8 @@ def _peak_six_hour_precip_details_from_group(
 
 
 def _peak_six_hour_precip_details_by_candidate(
-    root: Path,
-    init: str,
-    product: dict[str, Any],
+    groups: dict[str, dict[str, Any]], product: dict[str, Any],
 ) -> dict[str, list[dict[str, Any]]]:
-    package = load_step06_package(root, init)
-    groups = {
-        str(group.get("candidate_id")): group
-        for group in active_candidate_groups(package)
-        if isinstance(group, dict) and isinstance(group.get("candidate_id"), str)
-    }
     result: dict[str, list[dict[str, Any]]] = {}
     for candidate in product.get("surfaced_candidates", []):
         if not isinstance(candidate, dict):
@@ -6984,15 +6946,20 @@ def _write_stage(root: Path, stage: Path, product: dict[str, Any]) -> None:
             + "; ".join(language_errors[:12]),
         )
     overview_by_candidate = _prepare_overview_assets(root, product["init"], product, stage)
-    excluded_roles_by_candidate = _excluded_independent_roles(root, product["init"])
-    related_roles_by_candidate = _related_multivariable_role_assessments(root, product["init"])
+    init = product["init"]
+    package = load_step06_package(root, init)
+    groups_by_id = {str(group["candidate_id"]): group for group in active_candidate_groups(package)}
+    step07 = load_step07_results(root, init)
+    checks = _index_step07_results(step07, set(groups_by_id))
+    excluded_roles_by_candidate = _excluded_independent_roles(groups_by_id, checks)
+    related_roles_by_candidate = _related_multivariable_role_assessments(groups_by_id, checks)
     minimap_geography = _load_minimap_geography(root)
     region_guide_regions = _load_region_guide_regions(root)
     minority_report_path = step07_minority_report_path(root, product["init"])
     step07_minority_report = load_json_object(minority_report_path, code="STEP07_MINORITY_REPORT_MISSING")
     validate_schema(root, MINORITY_REPORT_SCHEMA, step07_minority_report, code="STEP07_MINORITY_REPORT_INVALID")
     step07_minority_report = _apply_minority_report_assets(step07_minority_report, product.get("minority_report_assets"))
-    peak_precip_details_by_candidate = _peak_six_hour_precip_details_by_candidate(root, product["init"], product)
+    peak_precip_details_by_candidate = _peak_six_hour_precip_details_by_candidate(groups_by_id, product)
     (stage / "forecaster_product.json").write_text(json.dumps(product, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (stage / "index.html").write_text(
         _render_html(

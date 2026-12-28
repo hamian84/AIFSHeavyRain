@@ -8,6 +8,8 @@ Neutral discovery tiles remain the primary autonomous-discovery space.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from copy import deepcopy
+from functools import lru_cache
 import csv
 from datetime import datetime, timezone
 import hashlib
@@ -16,6 +18,7 @@ from pathlib import Path
 import re
 from typing import Any, Iterable
 
+from func.shared.pipeline_common import file_version
 from func.shared.runtime_paths import resolve_logical_ref
 
 
@@ -80,6 +83,11 @@ def _bbox_dict(value: Any, *, owner: str) -> dict[str, float]:
 def load_operational_regions(path: str | Path) -> list[dict[str, Any]]:
     """Load and normalize the operational-region hierarchy."""
     source_path = Path(path)
+    return deepcopy(_operational_regions_revision(source_path, file_version(source_path)))
+
+
+@lru_cache(maxsize=8)
+def _operational_regions_revision(source_path: Path, version: tuple[int, int, int, int, int]) -> list[dict[str, Any]]:
     payload = _load_yaml(source_path)
     raw_regions = payload.get("regions")
     if not isinstance(raw_regions, list) or not raw_regions:

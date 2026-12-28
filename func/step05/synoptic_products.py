@@ -34,10 +34,10 @@ def _shared_product_style(root: Path, product_id: str) -> tuple[dict[str, Any], 
     """
     from func.shared.broad_map_style import resolve_render_style_config
     from func.shared.runtime_paths import runtime_path
-    import yaml
+    from func.shared.pipeline_common import load_yaml_cached
 
     config_path = runtime_path(root, "daba", "ai_pass1", "discovery_source_panel_products.yaml")
-    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    config = load_yaml_cached(config_path)
     if not isinstance(config, dict):
         raise ValueError("SYNOPTIC_STYLE_INVALID: product catalog must be a mapping")
     # Keep the original product style ID and plot_type. In particular, the

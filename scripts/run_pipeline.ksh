@@ -185,14 +185,18 @@ run_step()
     STEP_NAME="$1"
     shift
 
+    STEP_STARTED=${SECONDS}
     log "${STEP_NAME}_START init=${INIT}"
 
     if "$@"; then
+        log "STEP_METRICS init=${INIT} step=${STEP_NAME} elapsed_seconds=$((SECONDS - STEP_STARTED)) exit_code=0"
         log "${STEP_NAME}_OK init=${INIT}"
     else
         RC=$?
+        log "STEP_METRICS init=${INIT} step=${STEP_NAME} elapsed_seconds=$((SECONDS - STEP_STARTED)) exit_code=${RC}"
         log "${STEP_NAME}_FAIL init=${INIT} exit_code=${RC}"
         log "PIPELINE_FAIL init=${INIT} failed_step=${STEP_NAME}"
+        log "PIPELINE_METRICS init=${INIT} elapsed_seconds=$((SECONDS - PIPELINE_STARTED)) exit_code=${RC}"
         exit "${RC}"
     fi
 }
@@ -204,7 +208,12 @@ run_enabled()
     shift 2
 
     [ "${ENABLED}" = "True" ] || return 0
-    run_step "${STEP_NAME}" "$@"
+    if [ "${GNU_TIME_AVAILABLE}" = "True" ]; then
+        run_step "${STEP_NAME}" /usr/bin/time -q -a -o "${PIPELINE_LOG}" \
+            -f "STEP_RESOURCE_METRICS init=${INIT} step=${STEP_NAME} peak_rss_kib=%M elapsed_seconds=%e exit_code=%x" "$@"
+    else
+        run_step "${STEP_NAME}" "$@"
+    fi
 }
 
 web_exec()
@@ -349,7 +358,13 @@ run_cleanup()
 #####################################################################
 ### MAIN JOB PROCESS
 #
+PIPELINE_STARTED=${SECONDS}
+GNU_TIME_AVAILABLE=False
+if [ -x /usr/bin/time ] && /usr/bin/time --version 2>/dev/null | LC_ALL=C grep -qi 'gnu time'; then
+    GNU_TIME_AVAILABLE=True
+fi
 log "PIPELINE_START init=${INIT} init_mode=${INIT_MODE}"
+log "PIPELINE_MEASUREMENT init=${INIT} gnu_time_available=${GNU_TIME_AVAILABLE}"
 log "SWITCH STEP01=${STEP01} STEP02=${STEP02} STEP03=${STEP03} STEP04=${STEP04} STEP05=${STEP05} STEP06=${STEP06} STEP07=${STEP07} STEP08=${STEP08} STEP09=${STEP09} STEP10=${STEP10} WEB_PUBLISH=${WEB_PUBLISH} CLEANUP=${CLEANUP}"
 
 cd "${AIFS_ROOT}"
@@ -423,6 +438,7 @@ if [ "${CLEANUP}" = "True" ]; then
     run_cleanup
 fi
 
+log "PIPELINE_METRICS init=${INIT} elapsed_seconds=$((SECONDS - PIPELINE_STARTED)) exit_code=0"
 log "PIPELINE_OK init=${INIT}"
 
 #####################################################################

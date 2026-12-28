@@ -81,6 +81,10 @@ def _run_calculation_engine(
     hour_positions = {hour: index + 1 for index, hour in enumerate(forecast_hours)}
     last_reported_hour: int | None = None
     for line in process.stdout:
+        _, separator, metrics = line.partition("STEP02_GRIB_METRICS ")
+        if separator and metrics.startswith(f"init={init} "):
+            logger.info("STEP02_GRIB_METRICS %s", metrics.rstrip())
+            continue
         match = _ENGINE_FORECAST_HOUR_RE.search(line)
         if match is None:
             continue

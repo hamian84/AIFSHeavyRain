@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from collections import OrderedDict
 import json
 import logging
 import math
@@ -417,6 +418,53 @@ def open_field(path: Path, short_name: str, level: int | None, np: Any, xr: Any)
         ds.close()
 
 
+class RawFieldCache:
+    """Bounded decoded arrays for one analysis/init; callers get independent copies."""
+
+    def __init__(self, load, *, max_bytes: int = 32 * 1024 * 1024, max_entries: int = 48):
+        self.load = load
+        self.max_bytes = max_bytes
+        self.max_entries = max_entries
+        self.entries = OrderedDict()
+        self.size_bytes = 0
+        self.hits = 0
+        self.misses = 0
+        self.peak_bytes = 0
+
+    @staticmethod
+    def _signature(path: Path) -> tuple[int, int, int, int, int]:
+        stat = path.stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def __call__(self, path: Path, short_name: str, level: int | None):
+        # Filename paths come from one init's index and contain the forecast
+        # hour (or the reference file used for a static field).
+        signature = self._signature(path)
+        key = (path, short_name, level)
+        previous = self.entries.pop(key, None)
+        if previous is not None:
+            old_signature, array, size = previous
+            if signature == old_signature:
+                self.entries[key] = previous
+                self.hits += 1
+                return array.copy(deep=True)
+            self.size_bytes -= size
+        self.misses += 1
+        value = self.load(path, short_name, level)
+        if self._signature(path) != signature:
+            raise OSError(f"GRIB input changed during decoding: {path}")
+        # Count array and all coordinates, plus bookkeeping per entry.
+        size = int(value.nbytes) + sum(int(coord.nbytes) for coord in value.coords.values()) + 4096
+        if size <= self.max_bytes and self.max_entries > 0:
+            while self.entries and (self.size_bytes + size > self.max_bytes or len(self.entries) >= self.max_entries):
+                _, (_, _, discarded_size) = self.entries.popitem(last=False)
+                self.size_bytes -= discarded_size
+            self.entries[key] = (signature, value.copy(deep=True), size)
+            self.size_bytes += size
+            self.peak_bytes = max(self.peak_bytes, self.size_bytes)
+        return value
+
+
 def select_pressure_level(arr: Any, level: int):
     """Select a pressure level only when the GRIB field actually has a level dimension.
 
@@ -553,6 +601,7 @@ def build_feature_array(
     index: dict[tuple[str, int | None, int], Path],
     np: Any,
     xr: Any,
+    field_loader=None,
 ) -> tuple[Any | None, list[dict[str, Any]], list[str]]:
     component = get_component(spec.builder)
 
@@ -563,7 +612,7 @@ def build_feature_array(
         spec=spec,
         step=step,
         index=index,
-        open_field=load_from_path,
+        open_field=field_loader if field_loader is not None else load_from_path,
     )
     result = component.calculate(context)
     return result.array, result.missing_inputs, [str(p) for p in result.source_files]
@@ -623,12 +672,14 @@ def build_rows(
         raise ValueError("no matching features selected. Check --features or feature_definitions.yaml.")
     steps = sorted_forecast_hours(index)
 
+    cache_hits = cache_misses = cache_peak_bytes = 0
     for step in steps:
+        raw_fields = RawFieldCache(lambda path, name, level: open_field(path, name, level, np, xr))
         valid_time = (base_time + timedelta(hours=step)).isoformat(timespec="seconds")
         for spec in specs:
             logging.info("feature=%s step=f%03d", spec.feature_id, step)
             try:
-                arr, missing, source_files = build_feature_array(spec=spec, step=step, index=index, np=np, xr=xr)
+                arr, missing, source_files = build_feature_array(spec=spec, step=step, index=index, np=np, xr=xr, field_loader=raw_fields)
                 missing_all.extend(missing)
                 if arr is None:
                     continue
@@ -700,6 +751,14 @@ def build_rows(
                 logging.exception("feature calculation failed: feature=%s step=%s", spec.feature_id, step)
                 errors.append({"scope": "feature", "feature_id": spec.feature_id, "forecast_hour": step, "spatial_id": None, "error": str(exc)})
 
+        cache_hits += raw_fields.hits
+        cache_misses += raw_fields.misses
+        cache_peak_bytes = max(cache_peak_bytes, raw_fields.peak_bytes)
+
+    logging.info(
+        "STEP02_GRIB_METRICS init=%s decode_attempts=%s cache_hits=%s cache_misses=%s cache_peak_bytes=%s",
+        init, cache_misses, cache_hits, cache_misses, cache_peak_bytes,
+    )
     metadata = {
         "feature_specs": [
             {
@@ -873,12 +932,14 @@ def load_field_summary_policy(path: Path) -> dict[str, Any]:
 
 
 def load_yaml_mapping(path: Path, *, required: bool = True) -> dict[str, Any]:
-    yaml = import_yaml_module()
+    from func.shared.pipeline_common import load_yaml_cached
+
+    import_yaml_module()
     if not path.exists():
         if required:
             raise FileNotFoundError(f"YAML file not found: {path}")
         return {}
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data = load_yaml_cached(path)
     if data is None:
         return {}
     if not isinstance(data, dict):
