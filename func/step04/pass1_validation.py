@@ -3671,6 +3671,39 @@ def _apply_candidate_discovery_meteorological_qc(
         )
     return normalized, qc_notes
 
+def _candidate_evidence_errors(
+    evidence_groups: list[Any], candidate_ids: list[str], candidate_id_set: set[str],
+    attachment_by_id: dict[str, dict[str, Any]],
+) -> list[str]:
+    errors: list[str] = []
+    evidence_candidate_ids = [
+        str(group.get("candidate_id")) for group in evidence_groups if isinstance(group, dict)
+    ]
+    if Counter(evidence_candidate_ids) != Counter(candidate_ids):
+        errors.append("candidate_evidence must contain exactly one group for each candidate")
+    for group in evidence_groups:
+        if not isinstance(group, dict):
+            continue
+        candidate_id = str(group.get("candidate_id"))
+        if candidate_id not in candidate_id_set:
+            errors.append(f"candidate_evidence references unknown candidate_id: {candidate_id}")
+        for item in group.get("evidence_items", []):
+            if not isinstance(item, dict):
+                continue
+            asset_id = str(item.get("asset_id"))
+            source = attachment_by_id.get(asset_id)
+            if source is None:
+                errors.append(f"candidate evidence references unknown asset_id: {asset_id}")
+                continue
+            if item.get("product_id") != source.get("product_id"):
+                errors.append(f"candidate evidence product mismatch asset_id={asset_id}")
+            allowed_hours = {int(value) for value in source.get("forecast_hours", [])}
+            invalid_hours = sorted({int(value) for value in item.get("forecast_hours", [])} - allowed_hours)
+            if invalid_hours:
+                errors.append(f"candidate evidence has invalid forecast hours asset_id={asset_id}: {invalid_hours}")
+    return errors
+
+
 # Original func/step04/pass1_engine.py:6951
 def validate_final_response(
     response: dict[str, Any],
@@ -4143,31 +4176,7 @@ def validate_final_response(
         errors.append("analysis plan_id values must be unique")
 
     evidence_groups = response.get("candidate_evidence", [])
-    evidence_candidate_ids = [
-        str(group.get("candidate_id")) for group in evidence_groups if isinstance(group, dict)
-    ]
-    if Counter(evidence_candidate_ids) != Counter(candidate_ids):
-        errors.append("candidate_evidence must contain exactly one group for each candidate")
-    for group in evidence_groups:
-        if not isinstance(group, dict):
-            continue
-        candidate_id = str(group.get("candidate_id"))
-        if candidate_id not in candidate_id_set:
-            errors.append(f"candidate_evidence references unknown candidate_id: {candidate_id}")
-        for item in group.get("evidence_items", []):
-            if not isinstance(item, dict):
-                continue
-            asset_id = str(item.get("asset_id"))
-            source = attachment_by_id.get(asset_id)
-            if source is None:
-                errors.append(f"candidate evidence references unknown asset_id: {asset_id}")
-                continue
-            if item.get("product_id") != source.get("product_id"):
-                errors.append(f"candidate evidence product mismatch asset_id={asset_id}")
-            allowed_hours = {int(value) for value in source.get("forecast_hours", [])}
-            invalid_hours = sorted({int(value) for value in item.get("forecast_hours", [])} - allowed_hours)
-            if invalid_hours:
-                errors.append(f"candidate evidence has invalid forecast hours asset_id={asset_id}: {invalid_hours}")
+    errors.extend(_candidate_evidence_errors(evidence_groups, candidate_ids, candidate_id_set, attachment_by_id))
 
     request_ids: list[str] = []
     for request in response.get("analysis_data_requests", []):
@@ -5616,35 +5625,7 @@ def validate_candidate_discovery_response(
         )
 
     evidence_groups = response.get("candidate_evidence", [])
-    evidence_candidate_ids = [
-        str(item.get("candidate_id")) for item in evidence_groups if isinstance(item, dict)
-    ]
-    if Counter(evidence_candidate_ids) != Counter(candidate_ids):
-        errors.append("candidate_evidence must contain exactly one group for each candidate")
-    for group in evidence_groups:
-        if not isinstance(group, dict):
-            continue
-        candidate_id = str(group.get("candidate_id"))
-        if candidate_id not in candidate_id_set:
-            errors.append(f"candidate_evidence references unknown candidate_id: {candidate_id}")
-        for item in group.get("evidence_items", []):
-            if not isinstance(item, dict):
-                continue
-            asset_id = str(item.get("asset_id"))
-            source = attachment_by_id.get(asset_id)
-            if source is None:
-                errors.append(f"candidate evidence references unknown asset_id: {asset_id}")
-                continue
-            if item.get("product_id") != source.get("product_id"):
-                errors.append(f"candidate evidence product mismatch asset_id={asset_id}")
-            allowed_hours = {int(value) for value in source.get("forecast_hours", [])}
-            invalid_hours = sorted(
-                {int(value) for value in item.get("forecast_hours", [])} - allowed_hours
-            )
-            if invalid_hours:
-                errors.append(
-                    f"candidate evidence has invalid forecast hours asset_id={asset_id}: {invalid_hours}"
-                )
+    errors.extend(_candidate_evidence_errors(evidence_groups, candidate_ids, candidate_id_set, attachment_by_id))
 
     candidate_by_id = {
         str(item.get("candidate_id")): item

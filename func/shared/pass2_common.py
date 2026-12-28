@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
+from functools import lru_cache
+import hashlib
 import json
 import os
 from pathlib import Path
 from typing import Any
 
-from func.shared.pipeline_common import sha256sum
+from func.shared.pipeline_common import file_version
 from func.shared.runtime_paths import runtime_path
 
 
@@ -72,13 +75,19 @@ def _validate_local_schema_references(schema: dict[str, Any], *, schema_name: st
     visit(schema)
 
 
-def load_schema(root: Path, name: str) -> dict[str, Any]:
-    schema = load_json_object(runtime_path(root, "prompts", "schemas", name), code="SCHEMA_LOAD_FAILED")
+@lru_cache(maxsize=32)
+def _checked_draft2020_schema(schema_text: str) -> None:
+    import jsonschema
+
+    jsonschema.Draft202012Validator.check_schema(json.loads(schema_text))
+
+
+@lru_cache(maxsize=24)
+def _schema_revision(path: Path, version: tuple[int, int, int, int, int], name: str) -> dict[str, Any]:
+    schema = load_json_object(path, code="SCHEMA_LOAD_FAILED")
     _validate_local_schema_references(schema, schema_name=name)
     try:
-        import jsonschema
-
-        jsonschema.Draft202012Validator.check_schema(schema)
+        _checked_draft2020_schema(json.dumps(schema, ensure_ascii=False, separators=(",", ":")))
     except ModuleNotFoundError:
         pass
     except Exception as exc:
@@ -89,10 +98,33 @@ def load_schema(root: Path, name: str) -> dict[str, Any]:
     return schema
 
 
-def validate_schema(root: Path, name: str, value: dict[str, Any], *, code: str = "SCHEMA_VALIDATION_FAILED") -> None:
+def load_schema(root: Path, name: str) -> dict[str, Any]:
+    path = runtime_path(root, "prompts", "schemas", name)
+    try:
+        version = file_version(path)
+    except OSError as exc:
+        raise Pass2PipelineError("SCHEMA_LOAD_FAILED", f"Unable to read JSON {path}: {exc}") from exc
+    return deepcopy(_schema_revision(path, version, name))
+
+
+def validate_schema(
+    root: Path, name: str, value: dict[str, Any], *, code: str = "SCHEMA_VALIDATION_FAILED",
+    loaded_schema: dict[str, Any] | None = None,
+) -> None:
+    """Validate against the canonical schema already loaded for this request, if supplied."""
     try:
         import jsonschema
-        jsonschema.validate(value, load_schema(root, name))
+        schema = loaded_schema if loaded_schema is not None else load_schema(root, name)
+        validator_type = jsonschema.validators.validator_for(schema)
+        if validator_type is not jsonschema.Draft202012Validator:
+            validator_type.check_schema(schema)
+        elif loaded_schema is not None:
+            # Request callers normally supply a copy of a previously checked
+            # document. Validate changed or independently supplied content too.
+            _checked_draft2020_schema(json.dumps(schema, ensure_ascii=False, separators=(",", ":")))
+        error = jsonschema.exceptions.best_match(validator_type(schema).iter_errors(value))
+        if error is not None:
+            raise error
     except Pass2PipelineError:
         raise
     except ModuleNotFoundError as exc:
@@ -122,17 +154,22 @@ def write_validated_atomic(root: Path, path: Path, value: dict[str, Any], *, sch
 def template_text_and_hash(root: Path, name: str) -> tuple[str, str]:
     path = runtime_path(root, "prompts", "templates", name)
     try:
-        return path.read_text(encoding="utf-8"), sha256sum(path)
+        raw = path.read_bytes()
+        # Match read_text's universal-newline behavior while hashing the original bytes.
+        return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"), hashlib.sha256(raw).hexdigest()
     except OSError as exc:
         raise Pass2PipelineError("PROMPT_MISSING", f"Pass2 prompt is missing: {path}") from exc
 
 
-def image_data_url(path: Path) -> str:
+def image_data_url(path: Path, *, expected_sha256: str | None = None) -> str:
     try:
-        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+        content = path.read_bytes()
     except OSError as exc:
         raise Pass2PipelineError("PNG_MISSING", f"Unable to read evidence PNG: {path}") from exc
-    return "data:image/png;base64," + encoded
+    if isinstance(expected_sha256, str) and expected_sha256:
+        if hashlib.sha256(content).hexdigest() != expected_sha256.lower():
+            raise Pass2PipelineError("PNG_HASH_MISMATCH", f"Evidence PNG does not match its Step06 hash: {path}")
+    return "data:image/png;base64," + base64.b64encode(content).decode("ascii")
 
 
 def active_candidate_groups(package: dict[str, Any], candidate_id: str | None = None) -> list[dict[str, Any]]:

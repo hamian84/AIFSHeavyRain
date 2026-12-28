@@ -22,7 +22,7 @@ from func.shared.map_renderer import MapDomain, RenderContext, draw_product_pane
 from func.shared.overview_builder import _load_panel_fields, _save_figure
 from func.shared.pipeline_common import rel, sha256sum, write_json
 from func.shared.runtime_paths import resolve_step04_output_dir, runtime_path
-from func.step05.diagnostics import Step05DiagnosticError, physical_products_for
+from func.step05.diagnostics import AIFSFields, Step05DiagnosticError, physical_products_for
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -280,7 +280,7 @@ def _draw_candidate_outline(ax: Any, candidate_bbox: dict[str, float], render_do
         )
 
 
-def build_step05_candidate_overviews(*, root: Path, init: str) -> dict[str, Any]:
+def build_step05_candidate_overviews(*, root: Path, init: str, fields: AIFSFields | None = None) -> dict[str, Any]:
     step04 = _load_json(_step04_result_path(root, init))
     if step04.get("candidates") == []:
         out_dir = runtime_path(root, "daio", init, "step05", "overview")
@@ -321,31 +321,24 @@ def build_step05_candidate_overviews(*, root: Path, init: str) -> dict[str, Any]
     selected_hours = _request_hours_by_candidate_product(step04)
 
     raw_dir = runtime_path(root, "dain", init, "raw", "aifs")
-    if not raw_dir.is_dir() or not aifs_data.list_grib_files(raw_dir):
-        raise Step05DiagnosticError(
-            "GRIB_INPUT_MISSING",
-            f"No AIFS GRIB input is available under {raw_dir}. Check dain/<init>/raw/aifs.",
-        )
-    try:
-        index, _raw_loader, np_maps, xr_maps = aifs_data.build_loaders(root, init, raw_dir)
-    except Exception as exc:  # noqa: BLE001
-        raise Step05DiagnosticError("FIELD_LOAD_FAILED", f"Unable to index or open AIFS GRIB input: {exc}") from exc
-    if not index:
-        raise Step05DiagnosticError("GRIB_INPUT_MISSING", f"No usable AIFS GRIB fields were indexed from {raw_dir}.")
-    specs_by_id = {spec.feature_id: spec for spec in aifs_data.load_feature_definitions(runtime_path(root, "daba", "ai_pass1", "feature_definitions.yaml"))}
+    if fields is None or fields.root != root or fields.init != init or fields.raw_dir != raw_dir:
+        fields = AIFSFields.create(root, init)
+    index, np_maps, xr_maps = fields.index, fields.np_module, fields.xr
+    specs_by_id = fields.feature_specs
+    raw_fields = fields.raw_fields
 
     def feature_array_loader(feature_id: str, step: int):
         spec = specs_by_id.get(feature_id)
         if spec is None:
             return None, [{"feature_id": feature_id, "forecast_hour": step, "reason": "unknown feature_id"}], [], None
-        arr, missing, src = aifs_data.build_feature_array(spec=spec, step=step, index=index, np=np_maps, xr=xr_maps)
+        arr, missing, src = aifs_data.build_feature_array(spec=spec, step=step, index=index, np=np_maps, xr=xr_maps, field_loader=raw_fields)
         return arr, missing, [rel(root, Path(p)) for p in src], spec
 
     def raw_field_loader(short_name: str, level: int | None, step: int):
         source_path = index.get((short_name, level, step))
         if source_path is None:
             return None, [{"short_name": short_name, "level": level, "forecast_hour": step, "reason": "raw field not found"}], []
-        arr = aifs_data.open_field(source_path, short_name, level, np_maps, xr_maps)
+        arr = raw_fields(source_path, short_name, level)
         return arr, [], [rel(root, source_path)]
 
     default_style = dict(source_config.get("default_style", {}))

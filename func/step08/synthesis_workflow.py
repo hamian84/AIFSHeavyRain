@@ -1,6 +1,8 @@
 """Step step08 workflow responsibility; original function bodies preserved."""
 from __future__ import annotations
-from func.shared.ai_provider import request_model
+from dataclasses import dataclass
+
+from func.shared.ai_provider import ai_request_context, request_model
 from . import synthesis_context as _step_context
 
 # Original func/step08/synthesis.py:190
@@ -425,10 +427,30 @@ def _with_provenance(
     result["provenance"] = provenance
     return result
 
-# Original func/step08/synthesis.py:4103
-def dry_run_summary(root: Path, init: str, *, candidate_id: str | None = None) -> dict[str, Any]:
-    package = load_step06_package(root, init)
-    step07 = load_step07_results(root, init)
+@dataclass(frozen=True)
+class Step08Inputs:
+    """Validated input documents shared within one Step08 invocation."""
+    root: Path
+    init: str
+    package: dict[str, Any]
+    step07: dict[str, Any]
+
+
+def load_step08_inputs(root: Path, init: str) -> Step08Inputs:
+    return Step08Inputs(root, init, load_step06_package(root, init), load_step07_results(root, init))
+
+
+def _resolve_step08_inputs(root: Path, init: str, inputs: Step08Inputs | None) -> Step08Inputs:
+    if inputs is not None and inputs.root == root and inputs.init == init:
+        return inputs
+    return load_step08_inputs(root, init)
+
+
+def dry_run_summary(
+    root: Path, init: str, *, candidate_id: str | None = None, inputs: Step08Inputs | None = None,
+) -> dict[str, Any]:
+    prepared = _resolve_step08_inputs(root, init, inputs)
+    package, step07 = prepared.package, prepared.step07
     rows = []
     for group in active_candidate_groups(package, candidate_id):
         checks = _check_map(str(group["candidate_id"]), step07)
@@ -451,9 +473,10 @@ def run_step08(
     resume: bool = True,
     on_candidate_reuse: Any | None = None,
     on_candidate_checkpoint: Any | None = None,
+    inputs: Step08Inputs | None = None,
 ) -> dict[str, Any]:
-    package = load_step06_package(root, init)
-    step07 = load_step07_results(root, init)
+    prepared = _resolve_step08_inputs(root, init, inputs)
+    package, step07 = prepared.package, prepared.step07
     if step07.get("schema_version") != CHECK_RESULTS_VERSION:
         raise Pass2PipelineError(
             "STEP07_SCOPE_CONTRACT_REQUIRED",
@@ -468,8 +491,10 @@ def run_step08(
     _preflight_direct_precipitation_presence_anchors(selected_groups, step07)
     active_ids = {str(group["candidate_id"]) for group in active_groups}
     existing_by_candidate: dict[str, dict[str, Any]] = {}
+    last_checkpoint: dict[str, Any] | None = None
     if output_path.is_file():
         existing = load_json_object(output_path, code="STEP08_RESULT_INVALID")
+        last_checkpoint = existing
         if existing.get("init") == init and existing.get("schema_version") == RESULT_VERSION:
             existing = migrate_step08_document(existing)
             validate_schema(root, RESULT_SCHEMA, existing)
@@ -593,17 +618,11 @@ def run_step08(
         if no_usable_checks:
             raw_value = _deterministic_insufficient(root, group, checks)
         elif provider is not None:
-            raw_value = _call(
-                provider,
-                root,
-                config,
-                _messages(
-                    root,
-                    group,
-                    checks,
-                    prompt_text,
-                ),
-            )
+            base_messages = _messages(root, group, checks, prompt_text)
+            with ai_request_context(
+                init, "step08", stage="synthesis", candidate_id=group_id, check_ids=sorted(checks),
+            ):
+                raw_value = _call(provider, root, config, [dict(message) for message in base_messages])
             raw_value = _attach_immutable_step08_context(group, raw_value)
             raw_value, signal_reference_fixes = _normalize_signal_evidence_check_ids(group, checks, raw_value)
             if signal_reference_fixes:
@@ -668,6 +687,7 @@ def run_step08(
                             provider, root, config, group, checks, prompt_text,
                             raw_value, unit,
                             reason_code=exc.code, reason_message=str(exc),
+                            base_messages=base_messages, init=init,
                         )
                     semantic_repair_counts[exc.code] = repair_attempt
                     raw_value, semantic_signal_fixes = _normalize_signal_evidence_check_ids(group, checks, raw_value)
@@ -708,6 +728,7 @@ def run_step08(
                             raw_value, unit,
                             reason_code="NARRATIVE_LANGUAGE_INVALID",
                             reason_message=_step08_language_repair_reason(language_errors),
+                            base_messages=base_messages, init=init,
                         )
                     raw_value, language_signal_fixes = _normalize_signal_evidence_check_ids(group, checks, raw_value)
                     if language_signal_fixes:
@@ -740,6 +761,7 @@ def run_step08(
                             raw_value, unit,
                             reason_code="OBSERVABLE_IDENTITY_INVALID",
                             reason_message=_step08_observable_repair_reason(observable_errors),
+                            base_messages=base_messages, init=init,
                         )
                     raw_value, observable_signal_fixes = _normalize_signal_evidence_check_ids(group, checks, raw_value)
                     if observable_signal_fixes:
@@ -775,6 +797,7 @@ def run_step08(
                             raw_value, unit,
                             reason_code="ALIGNMENT_NARRATIVE_INVALID",
                             reason_message=_step08_alignment_narrative_repair_reason(alignment_narrative_errors),
+                            base_messages=base_messages, init=init,
                         )
                     raw_value, alignment_signal_fixes = _normalize_signal_evidence_check_ids(group, checks, raw_value)
                     if alignment_signal_fixes:
@@ -830,8 +853,8 @@ def run_step08(
                 if str(active_group["candidate_id"]) in output_by_candidate
             ],
         }
-        validate_schema(root, RESULT_SCHEMA, checkpoint)
         write_validated_atomic(root, output_path, checkpoint, schema_name=RESULT_SCHEMA)
+        last_checkpoint = checkpoint
         if on_candidate_checkpoint is not None:
             try:
                 on_candidate_checkpoint(group_id, len(checkpoint["candidates"]), len(active_groups))
@@ -840,13 +863,15 @@ def run_step08(
 
     output = [output_by_candidate[str(group["candidate_id"])] for group in active_groups if str(group["candidate_id"]) in output_by_candidate]
     document = {"schema_version": RESULT_VERSION, "init": init, "candidates": output}
-    validate_schema(root, RESULT_SCHEMA, document)
-    write_validated_atomic(root, output_path, document, schema_name=RESULT_SCHEMA)
+    if last_checkpoint != document or not output_path.is_file():
+        write_validated_atomic(root, output_path, document, schema_name=RESULT_SCHEMA)
     # Re-read the actual persisted document. STEP08_OK must not be emitted for
     # a checkpoint with a missing verified comparison, even if serialization or
     # a later migration path altered the in-memory object.
     persisted = load_json_object(output_path, code="STEP08_RESULT_INVALID")
     validate_schema(root, RESULT_SCHEMA, persisted)
+    if persisted != document:
+        raise Pass2PipelineError("STEP08_RESULT_INVALID", "Persisted Step08 result differs from the finalized checkpoint.")
     persisted_by_id = {
         str(item.get("candidate_id")): item
         for item in persisted.get("candidates", [])

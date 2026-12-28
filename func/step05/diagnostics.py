@@ -8,7 +8,7 @@ with fixture requests without writing an operational package.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -209,6 +209,13 @@ class AIFSFields:
     np_module: Any
     xr: Any
     feature_specs: dict[str, Any]
+    raw_dir: Path | None = None
+    raw_fields: aifs_data.RawFieldCache = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self.raw_fields = aifs_data.RawFieldCache(
+            lambda path, name, level: aifs_data.open_field(path, name, level, self.np_module, self.xr),
+        )
 
     @classmethod
     def create(cls, root: Path, init: str) -> "AIFSFields":
@@ -230,7 +237,7 @@ class AIFSFields:
             raise Step05DiagnosticError("FIELD_LOAD_FAILED", f"Unable to index local AIFS GRIB: {exc}") from exc
         if not index:
             raise Step05DiagnosticError("GRIB_INPUT_MISSING", f"No usable AIFS GRIB fields were indexed under {raw_dir}.")
-        return cls(root=root, init=init, index=index, np_module=np_module, xr=xr, feature_specs=specs)
+        return cls(root=root, init=init, index=index, np_module=np_module, xr=xr, feature_specs=specs, raw_dir=raw_dir)
 
     def raw(self, short_name: str, level: int | None, hour: int) -> Any:
         path = self.index.get((short_name, level, int(hour)))
@@ -241,7 +248,7 @@ class AIFSFields:
                 f"Required AIFS field {short_name} ({level_label}) is absent at F{hour:03d}.",
             )
         try:
-            return aifs_data.open_field(path, short_name, level, self.np_module, self.xr)
+            return self.raw_fields(path, short_name, level)
         except Exception as exc:  # noqa: BLE001
             raise Step05DiagnosticError(
                 "FIELD_LOAD_FAILED",
@@ -259,6 +266,7 @@ class AIFSFields:
                 index=self.index,
                 np=self.np_module,
                 xr=self.xr,
+                field_loader=self.raw_fields,
             )
         except Exception as exc:  # noqa: BLE001
             raise Step05DiagnosticError("FIELD_LOAD_FAILED", f"Unable to calculate {feature_id} at F{hour:03d}: {exc}") from exc
@@ -1654,6 +1662,7 @@ def render_request_images(
                 try:
                     rendered = render_spatial_field_png(
                         root=root, init=init, request=rendered_request, forecast_hour=hour, output_path=output,
+                        prepared_fields=fields,
                     )
                 except Step05RenderError as exc:
                     raise Step05DiagnosticError(exc.code, str(exc)) from exc

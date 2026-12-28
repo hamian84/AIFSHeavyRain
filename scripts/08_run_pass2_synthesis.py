@@ -96,7 +96,8 @@ def main(argv: list[str] | None = None) -> int:
         config = _config(args)
         model = request_model(config["provider"], config["model"], config["reasoning_effort"])
         repair_model = request_model(config["provider"], config["model"], config["repair_reasoning_effort"])
-        summary = dry_run_summary(ROOT, args.init, candidate_id=args.candidate_id)
+        inputs = workflow.load_step08_inputs(ROOT, args.init)
+        summary = dry_run_summary(ROOT, args.init, candidate_id=args.candidate_id, inputs=inputs)
         candidate_count = len(summary["candidates"])
         ai_processed_count = summary["expected_api_calls"]
         logger.info(
@@ -212,6 +213,7 @@ def main(argv: list[str] | None = None) -> int:
             config=config,
             provider=provider,
             candidate_id=args.candidate_id,
+            inputs=inputs,
             on_language_retry=log_language_retry,
             on_observable_retry=log_observable_retry,
             on_semantic_retry=log_semantic_retry,

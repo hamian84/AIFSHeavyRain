@@ -3,6 +3,7 @@ from __future__ import annotations
 from decimal import Decimal
 from math import isfinite
 from . import synthesis_context as _step_context
+from func.shared.ai_provider import ai_request_context, complete_with_metrics
 from func.shared.diagnostic_contracts import physical_evidence_semantics
 from func.shared.quantitative_consistency import quantitative_feature_semantics
 from func.shared.synoptic_policy import EXPLANATION_ONLY_DIAGNOSTICS
@@ -68,7 +69,7 @@ def _deterministic_operational_guidance(
         current_action = "현재 상세 판독 근거가 충분하지 않아 판단을 보류하고 추가 자료를 확인합니다."
     return {
         "current_action": current_action,
-        "next_check": f"F{start:03d}–F{end:03d} 구간에서 모델 강수량과 강수 발달 환경의 변화를 재확인합니다.",
+        "next_check": f"F{start:03d}–F{end:03d} 구간에서 모델 강수량과 강수 발달 환경의 유지 여부를 확인하고, 상세 근거가 확보되면 현재 판단을 재검토합니다.",
         "interpretation_limit": "확인되지 않은 모델 강수 예측, 강수 발달 환경 또는 시공간 일치를 확정적으로 해석하지 않습니다.",
         "evidence_check_ids": sorted(checks),
     }
@@ -205,7 +206,7 @@ def _deterministic_insufficient(root: Path, group: dict[str, Any], checks: dict[
         "final_assessment": final_text,
         "revision": {
             "revised_candidate_name": fallback_name,
-            "candidate_name_revision_reason": "사용 가능한 상세 판독 근거가 없어 SYSTEM 공간 계약에서 허용된 보수적 표시명을 사용합니다.",
+            "candidate_name_revision_reason": "사용 가능한 상세 판독 근거가 없어 확인된 위치 범위에 맞는 보수적 표시명을 사용합니다.",
             "candidate_name_revision_evidence_check_ids": fallback_name_evidence,
             "revised_area": None,
             "revised_time_window": None,
@@ -338,6 +339,7 @@ def _messages(
     context = group["candidate_context"]
     plan = context["analysis_plan"]
     check_specifications = _check_specifications(group)
+    questions = _question_rows(str(group["candidate_id"]), plan)
     verified_relations = _verified_quantitative_relations(checks)
     unusable_check_ids = sorted(set(checks) - _usable_check_ids(checks))
     payload = {
@@ -346,13 +348,13 @@ def _messages(
         "candidate_analysis_region_index": _candidate_analysis_region_index(root, group),
         "hypotheses": plan.get("hypotheses", []),
         "hypothesis_evidence_grounding_contract": _hypothesis_evidence_grounding_contract(group, checks),
-        "forecaster_questions": _question_rows(str(group["candidate_id"]), plan),
+        "forecaster_questions": questions,
         "check_assessments": [_public_check_assessment(checks[check_id]) for check_id in sorted(checks)],
         "verified_quantitative_relations": [verified_relations[key] for key in sorted(verified_relations)],
         "precipitation_series_context": _precipitation_series_context(group, verified_relations),
         "physical_evidence_semantics": _physical_synthesis_context(checks, verified_relations),
         "required_forecaster_quantitative_facts": requirements_for_questions(
-            _question_rows(str(group["candidate_id"]), plan), verified_relations,
+            questions, verified_relations,
         ),
         "unusable_check_ids": unusable_check_ids,
         "allowed_precursor_evidence_paths": _usable_precursor_evidence_paths(group, checks),
@@ -361,7 +363,7 @@ def _messages(
         # Distinguish available detailed products from usable Step07 evidence.
         "observable_grounding_contract": _observable_grounding_contract(group, checks),
         "candidate_name_grounding_contract": _candidate_name_grounding_contract(root, group, checks),
-        "evidence_reference_contract": _reference_repair_constraints(group, checks),
+        "evidence_reference_contract": _reference_repair_constraints(group, checks, verified_relations),
         "check_semantics": [
             _public_check_semantics(check_specifications[check_id])
             for check_id in sorted(check_specifications)
@@ -407,7 +409,7 @@ def _messages(
 def _call(provider: AIProvider, root: Path, config: dict[str, str], messages: list[dict[str, Any]]) -> dict[str, Any]:
     canonical = load_schema(root, SYNTHESIS_SCHEMA)
     schema = build_openai_transport_schema(canonical) if provider.api_family == "responses" else canonical
-    response = provider.complete(messages=messages, model=config["model"], max_tokens=10000, schema=schema, schema_name="AIFSPass2CandidateSynthesis", structured_output_mode="auto", image_detail=config["image_detail"], reasoning_effort=config["reasoning_effort"])
+    response = complete_with_metrics(provider, messages=messages, model=config["model"], max_tokens=10000, schema=schema, schema_name="AIFSPass2CandidateSynthesis", structured_output_mode="auto", image_detail=config["image_detail"], reasoning_effort=config["reasoning_effort"])
     return _decode_validate_synthesis_provider_response(root, response, canonical, provider.api_family)
 
 # Original func/step08/synthesis.py:1864
@@ -465,6 +467,8 @@ def _regenerate_step08_semantic_unit(
     *,
     reason_code: str,
     reason_message: str,
+    base_messages: list[dict[str, Any]] | None = None,
+    init: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Regenerate one complete Step08 semantic unit from the original Step07 evidence.
 
@@ -473,7 +477,8 @@ def _regenerate_step08_semantic_unit(
     """
     canonical = _step08_regeneration_schema(root, unit)
     schema = build_openai_transport_schema(canonical) if provider.api_family == "responses" else canonical
-    base_messages = _messages(root, group, checks, prompt_text)
+    if base_messages is None:
+        base_messages = _messages(root, group, checks, prompt_text)
     repair_context: dict[str, Any] = {
         "regeneration_mode": "atomic_semantic_unit",
         "regeneration_unit": unit,
@@ -484,10 +489,6 @@ def _regenerate_step08_semantic_unit(
             "서로 일관된 하나의 판단으로 처음부터 다시 생성하십시오. 다른 의미 단위는 반환하지 마십시오."
         ),
     }
-    if reason_code in {"ALIGNMENT_NARRATIVE_INVALID", "HYPOTHESIS_EVIDENCE_INVALID"}:
-        repair_context["hypothesis_evidence_grounding_contract"] = (
-            _hypothesis_evidence_grounding_contract(group, checks)
-        )
     if reason_code == "ALIGNMENT_NARRATIVE_INVALID":
         signal = response.get("signal_assessment") if isinstance(response.get("signal_assessment"), dict) else {}
         repair_context["alignment_narrative_contract"] = _localized_alignment_narrative_contract(
@@ -529,9 +530,6 @@ def _regenerate_step08_semantic_unit(
             root, group, checks
         )
     if reason_code == "CANDIDATE_NAME_REVISION_INVALID":
-        context = group.get("candidate_context") if isinstance(group.get("candidate_context"), dict) else {}
-        candidate = context.get("candidate") if isinstance(context.get("candidate"), dict) else {}
-        repair_context["candidate_name_grounding_contract"] = _candidate_name_grounding_contract(root, group, checks)
         repair_context["candidate_name_revision_instruction"] = (
             "revised_candidate_name은 candidate_name_grounding_contract.allowed_display_names 중 하나를 정확히 선택하십시오. "
             "허용 목록 밖 지명·방향·공간범위를 새로 만들지 마십시오. candidate_name_revision_reason에는 선택 이유를 작성하고, "
@@ -539,7 +537,6 @@ def _regenerate_step08_semantic_unit(
             "강수객체가 권역 일부·경계·인접 영역에만 걸친 경우 더 넓은 권역명으로 일반화하지 마십시오."
         )
     if reason_code == "OBSERVABLE_IDENTITY_INVALID":
-        repair_context["observable_grounding_contract"] = _observable_grounding_contract(group, checks)
         repair_context["observable_grounding_instruction"] = (
             "observable_grounding_contract의 state를 우선 적용하십시오. "
             "state=available_but_unusable인 물리량은 자료가 존재하지만 Step08 결론 근거로 사용할 수 없습니다. "
@@ -568,14 +565,6 @@ def _regenerate_step08_semantic_unit(
                 "uncertain 또는 insufficient_evidence로 재판정하며, 다른 가설의 Check를 빌리지 마십시오. "
                 "해당 가설의 이전 Step08 assessment는 수정할 수 있으며 Step07 판정만 불변입니다."
             )
-        repair_context["required_forecaster_quantitative_facts"] = requirements_for_questions(
-            _question_rows(str(group["candidate_id"]), group["candidate_context"]["analysis_plan"]),
-            _verified_quantitative_relations(checks),
-        )
-        repair_context["evidence_reference_contract"] = _reference_repair_constraints(group, checks)
-        repair_context["hypothesis_evidence_grounding_contract"] = (
-            _hypothesis_evidence_grounding_contract(group, checks)
-        )
         repair_context["constraints"] = (
             "Step04의 hypothesis statement, supporting_check_ids, opposing_check_ids와 forecaster question 원문은 출력 스키마에 없으며 Python이 원본으로 결합합니다. "
             "각 가설평가와 질문답변 객체는 입력에 있는 hypothesis_id/forecaster_question_id를 그대로 사용하고 assessment/answer, evidence_check_ids, quantitative_relation_ids, "
@@ -593,7 +582,6 @@ def _regenerate_step08_semantic_unit(
             "근거 배열은 비우며, 확인된 다른 가설의 결합 요소를 이 가설에 덧붙이지 마십시오."
         )
     elif unit == "signal_conclusion_block":
-        repair_context["signal_grounding_contract"] = _signal_grounding_contract(group, checks)
         repair_context["constraints"] = (
             "signal_assessment 전체와 그 판단에 종속되는 uncertainties, final_assessment, revision, operational_brief, operational_guidance를 한 번에 다시 생성하십시오. "
             "현재 오류 하나만 고치지 말고 signal_grounding_contract의 direct precipitation required_status/presence anchor, precursor evidence, positive alignment, environment confirmed, environment persistence, physical_synthesis 조건을 모두 동시에 만족시키십시오. direct status가 presence anchor로 통제되는 경우 이동·연속성·조직화·강도 관련 Check로 그 상태를 다시 해석하지 마십시오. "
@@ -666,19 +654,24 @@ def _regenerate_step08_semantic_unit(
             "그 변화가 강수 전망과 부합하거나 어긋나는 이유와 판단의 한계를 함께 설명하십시오."
         )
     messages = [
-        *base_messages,
+        *(dict(message) for message in base_messages),
         {"role": "user", "content": json.dumps(repair_context, ensure_ascii=False)},
     ]
-    provider_response = provider.complete(
-        messages=messages,
-        model=config["model"],
-        max_tokens=10000,
-        schema=schema,
-        schema_name=f"AIFSPass2{unit.title().replace('_', '')}Regeneration",
-        structured_output_mode="auto",
-        image_detail=config["image_detail"],
-        reasoning_effort=config.get("repair_reasoning_effort", config["reasoning_effort"]),
-    )
+    with ai_request_context(
+        init, "step08", stage=unit, candidate_id=group["candidate_id"],
+        check_ids=sorted(checks), reason_code=reason_code,
+    ):
+        provider_response = complete_with_metrics(
+            provider,
+            messages=messages,
+            model=config["model"],
+            max_tokens=10000,
+            schema=schema,
+            schema_name=f"AIFSPass2{unit.title().replace('_', '')}Regeneration",
+            structured_output_mode="auto",
+            image_detail=config["image_detail"],
+            reasoning_effort=config.get("repair_reasoning_effort", config["reasoning_effort"]),
+        )
     content = (
         normalize_openai_transport_json(provider_response.content, canonical)
         if provider.api_family == "responses"
@@ -802,10 +795,12 @@ def _public_check_semantics(specification: dict[str, Any]) -> dict[str, Any]:
     }
 
 # Original func/step08/synthesis.py:2570
-def _reference_repair_constraints(group: dict[str, Any], checks: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Build deterministic relation/check constraints for one Step08 repair call."""
+def _reference_repair_constraints(
+    group: dict[str, Any], checks: dict[str, dict[str, Any]],
+    verified_relations: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Build deterministic relation and Check references from the same payload evidence."""
     usable_checks = _usable_check_ids(checks)
-    verified_relations = _verified_quantitative_relations(checks)
     plan = group["candidate_context"]["analysis_plan"]
     hypothesis_constraints: dict[str, dict[str, list[str]]] = {}
     for hypothesis in plan.get("hypotheses", []):

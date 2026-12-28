@@ -2322,5 +2322,5 @@ def _decode_validate_synthesis_provider_response(root: Path, response, canonical
         raise Pass2PipelineError("PROVIDER_RESULT_INVALID", "Step08 provider response is not JSON.") from exc
     if not isinstance(value, dict):
         raise Pass2PipelineError("PROVIDER_RESULT_INVALID", "Step08 provider response root must be an object.")
-    validate_schema(root, SYNTHESIS_SCHEMA, value, code="PROVIDER_RESULT_INVALID")
+    validate_schema(root, SYNTHESIS_SCHEMA, value, code="PROVIDER_RESULT_INVALID", loaded_schema=canonical)
     return value

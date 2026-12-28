@@ -9,9 +9,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from func.shared.pipeline_common import load_yaml_cached
 from func.shared.runtime_paths import logical_ref, resolve_logical_ref
 
-import yaml
 from PIL import Image
 
 
@@ -72,7 +72,7 @@ ROOT_KEYS = {
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
-    value = yaml.safe_load(path.read_text(encoding="utf-8"))
+    value = load_yaml_cached(path)
     if not isinstance(value, dict):
         raise ValueError(f"render style YAML root must be mapping: {path}")
     return value

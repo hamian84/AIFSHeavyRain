@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+from functools import lru_cache
 import hashlib
 import json
 import logging
@@ -195,6 +197,24 @@ def sha256sum(path: Path) -> str:
 def canonical_hash(value: Any) -> str:
     payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def file_version(path: Path) -> tuple[int, int, int, int, int]:
+    """Identify a local file revision, including atomic replacements."""
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=16)
+def _yaml_revision(path: Path, version: tuple[int, int, int, int, int]) -> Any:
+    import yaml
+
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def load_yaml_cached(path: Path) -> Any:
+    """Parse a stable YAML revision once; callers receive isolated objects."""
+    return deepcopy(_yaml_revision(path, file_version(path)))
 
 
 def load_json(path: Path) -> dict[str, Any]:

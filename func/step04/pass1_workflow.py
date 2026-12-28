@@ -1,6 +1,8 @@
 """Step step04 workflow responsibility; original function bodies preserved."""
 from __future__ import annotations
-from func.shared.ai_provider import AntigravityTerminalError, RESPONSES_SCHEMA_PROVIDERS, SUPPORTED_PROVIDERS
+from func.shared.ai_provider import (
+    AntigravityTerminalError, RESPONSES_SCHEMA_PROVIDERS, SUPPORTED_PROVIDERS, ai_request_context,
+)
 from func.shared.synoptic_policy import synoptic_context_hours
 from . import pass1_context as _step_context
 AIFS_NATIVE_SPATIAL_INTERVAL_DEGREES = getattr(_step_context, 'AIFS_NATIVE_SPATIAL_INTERVAL_DEGREES')
@@ -621,6 +623,14 @@ def call_and_validate_json(
     fixed_field_mismatches: list[dict[str, Any]] = []
     atomic_repair_history: list[dict[str, Any]] = []
 
+    def request_provider(stage: str, **request):
+        identity = repair_identity or {}
+        with ai_request_context(
+            getattr(client, "init", None), "step04", stage=stage,
+            candidate_id=identity.get("candidate_id"),
+        ):
+            return _step04_provider_complete(client, **request)
+
     def parse_normalize_validate(raw_text: str, *, stage: str) -> tuple[dict[str, Any], list[str]]:
         return _step04_parse_normalize_validate(
             raw_text, stage=stage,
@@ -641,7 +651,7 @@ def call_and_validate_json(
             retry_index,
             errors[:10],
         )
-        retry_result = _step04_provider_complete(client,
+        retry_result = request_provider(stage_prefix,
             model=model,
             messages=build_source_grounded_retry_messages(
                 messages,
@@ -670,7 +680,7 @@ def call_and_validate_json(
             stage=f"{stage_prefix}_{retry_index}",
         )
 
-    result = _step04_provider_complete(client,
+    result = request_provider("initial",
         model=model,
         messages=messages,
         response_schema=schema,
@@ -933,7 +943,7 @@ def call_and_validate_json(
                 repair_messages.append(
                     {"role": "user", "content": json.dumps(repair_prompt, ensure_ascii=False)}
                 )
-                repair_result = _step04_provider_complete(client,
+                repair_result = request_provider("schema_repair",
                     model=model,
                     messages=repair_messages,
                     response_schema=repair_schema,
@@ -1191,7 +1201,7 @@ def call_and_validate_json(
         repair_messages.append(
             {"role": "user", "content": json.dumps(repair_prompt, ensure_ascii=False)}
         )
-        repair_result = _step04_provider_complete(client,
+        repair_result = request_provider("semantic_regeneration",
             model=model,
             messages=repair_messages,
             response_schema=chunk_response_schema,
@@ -1231,7 +1241,7 @@ def call_and_validate_json(
             compact_length_recovery["max_tokens"],
             errors[:10],
         )
-        compact_result = _step04_provider_complete(client,
+        compact_result = request_provider("compact_length_recovery",
             model=model,
             messages=compact_length_recovery["messages"],
             response_schema=compact_length_recovery["schema"],
@@ -5096,6 +5106,8 @@ def main(*, checkpoint_publisher: Callable[[str, str], None] | None = None, prel
             reasoning_efforts=reasoning_efforts,
             transport_schemas={key: load_json(path) for key, path in transport_paths.items()} if args.provider in RESPONSES_SCHEMA_PROVIDERS else {},
         )
+
+        client.init = args.init
 
         final_validated_path = pass1_dir / "ai_candidate_response.validated.json"
         replace_final_outputs = args.overwrite or args.overwrite_group_summaries

@@ -11,7 +11,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from func.shared.ai_provider import (  # noqa: E402
-    IMAGE_DETAILS, SUPPORTED_PROVIDERS, AntigravityTerminalError,
+    IMAGE_DETAILS, SUPPORTED_PROVIDERS, ProviderError,
     build_provider, provider_defaults, request_model, resolve_ai_settings,
 )
 from func.shared.env_loader import load_project_env  # noqa: E402
@@ -130,7 +130,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         package = load_step06_package(ROOT, args.init)
         config = _config(args)
-        summary = dry_run_summary(package, candidate_id=args.candidate_id, config=config, root=ROOT)
+        prepared_summary = workflow.prepare_step07_summary(package, candidate_id=args.candidate_id, config=config, root=ROOT)
+        summary = prepared_summary.summary
         total_checks = len(summary["checks"])
         reused_checks = _reused_check_count(summary, init=args.init, overwrite=args.overwrite)
         new_checks = total_checks - reused_checks
@@ -256,6 +257,7 @@ def main(argv: list[str] | None = None) -> int:
             provider=provider,
             candidate_id=args.candidate_id,
             overwrite=args.overwrite,
+            prepared_summary=prepared_summary,
             on_grounding_retry=log_grounding_retry,
             on_quantitative_selector_dedup=log_quantitative_selector_dedup,
             on_quantitative_relation_selector_autofix=log_quantitative_relation_selector_autofix,
@@ -306,7 +308,7 @@ def main(argv: list[str] | None = None) -> int:
             f"2/3:{agreement_counts['majority']} unresolved:{agreement_counts['unresolved']}"
         )
         return 0
-    except (Pass2PipelineError, AntigravityTerminalError, OSError, ValueError) as exc:
+    except (Pass2PipelineError, ProviderError, OSError, ValueError) as exc:
         code = exc.code if isinstance(exc, Pass2PipelineError) else "STEP07_FAILED"
         if not args.dry_run and args.candidate_id is None:
             update_run_status(root=ROOT, init=args.init, step="step07", status="failed")
