@@ -1,5 +1,23 @@
 # 근거 등록부 및 복원 감사
 
+2027-01-02 KST 갱신 · [기준 커밋 a87265c](https://github.com/hamian84/AIFSHeavyRain/commit/a87265c5e9ffb94b55aaea9a0c5516c2a3b01d27) · Step10 종합판단 배치 개선 코드 작성·격리 검증 완료 / 운영 및 Git 미반영
+
+## 2027-01-02 Step10 종합판단 배치 개선 근거
+
+| 근거 | 확인 범위 | 해석의 한계 |
+|---|---|---|
+| [2027010112 실제 운영 페이지](https://aifsheavyrain.duckdns.org/2027010112/) | 초기시각 2027-01-01 21 KST, 생성시각 2027-01-02 07:59 KST, 표출 후보 4개. 1,363 CSS px 너비에서 기존 일기도와 판단 영역 높이를 실측 | 수정 전 화면의 증거이며 수정 후 여백 감소량은 미실측 |
+| [기준 main a87265c](https://github.com/hamian84/AIFSHeavyRain/commit/a87265c5e9ffb94b55aaea9a0c5516c2a3b01d27) | `func/step10/forecaster_product.py` 원본 Git blob `7114d1fe600b37c08d0b06b5f18aea2530f01aec` 일치 | 운영 서버의 배포 파일 전체 지문은 미확인 |
+| 사용자 승인 권장 HTML 시안 및 수정 코드 | 상단 좌우 유지, 종합판단·상세 분석 전체 너비. 수정 파일 Git blob `71dfcc7b5a46563e5be2680bc56bce222cb3149d`, SHA256 `b2490098afbc2229818382d5394ffe8c86c298f4690fa16cabedb5963a30437c` | 시안·변경본의 실제 브라우저 렌더링 미수행 |
+| 격리 렌더링/전후 DOM 비교 | 원본 운영 HTML 조각 활용 네 후보 분석·상세분석 원문 일치. 전체 템플릿 4·1·0개 조건 및 JavaScript 동일 | 관련 없는 의존성은 대체; 전체 모듈 import, 운영 Step10 실행 및 UI 통합시험 아님 |
+| 최초 코드 단독 배포 ZIP | SHA256 `9ef3315526776d460596308f0b83254777662684dd55acbb5358d3ef0f074c5c` | 문서 추가 통합 ZIP과 구분. 실제 적용·Git 반영 미확인 |
+
+원본 HTML, 이미지, 임시 시험파일 및 배포 보고서는 Git에 추가하지 않는다. [검증 이력](VALIDATION_HISTORY.md)에 시험 범위와 미수행 사항을 기록한다.
+
+---
+
+> 아래는 이전 기록이며 당시 기준과 상태를 그대로 보존한다.
+
 2026-12-29 KST 갱신 · [기준 커밋 b85b654](https://github.com/hamian84/AIFSHeavyRain/commit/b85b65437704688957ab3563a4a5ee1631dded7c) · 1~7차 최적화 운영 시험 확인 / Git 반영 전
 
 ## 2026-12-28~29 최적화 근거

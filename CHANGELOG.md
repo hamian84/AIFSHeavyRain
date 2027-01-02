@@ -1,5 +1,24 @@
 # 변경 이력 (CHANGELOG)
 
+2027-01-02 KST 갱신 · [기준 커밋 a87265c](https://github.com/hamian84/AIFSHeavyRain/commit/a87265c5e9ffb94b55aaea9a0c5516c2a3b01d27) · Step10 종합판단 배치 개선 코드 작성·격리 검증 완료 / 운영 및 Git 미반영
+
+## [Unreleased] — 2027-01-02 Step10 종합판단 배치 개선
+
+### 변경
+
+- `func/step10/forecaster_product.py`의 종합판단과 상세 분석 보기를 일기도·운영 요약의 좌우 배치 아래로 이동하여 후보 영역 전체 너비를 사용하도록 변경했다.
+- 종합판단 본문 15px(모바일 14px), 줄 간격 1.72, 문단 간격 11px을 적용했다. 일기도, 운영 요약, 감시 정보, 기본 접힘 상태, 신호체인 및 후속 상세분석은 유지한다.
+- 템플릿 식별값을 `step10-forecaster-triage-v43-full-width-assessment`로 갱신했다. 생성기 버전·입출력 스키마·Step01~09·AI 프롬프트·검증 규칙 및 JavaScript는 변경하지 않았다.
+
+### 검증 및 배포 주의
+
+- 기존 `2027010112` 운영 HTML의 네 후보 조각으로 격리 렌더링 4/4, 후보 4·1·0개 조건의 전체 템플릿 격리 렌더링 3/3, Python 및 JavaScript 문법 검사를 통과했다. 분석·상세분석 원문과 의도한 배치/CSS 외 HTML 및 JavaScript가 일치함을 확인했다.
+- 실제 운영 Step10 재생성·웹 발행과 수정 화면의 브라우저 동작 검증은 미수행이다. 기존 산출물을 보존한 뒤 Step10만 재생성하고 웹 결과를 확인한다. 상세 근거는 [개발 이력](docs/DEVELOPMENT_HISTORY.md), [검증 이력](docs/VALIDATION_HISTORY.md)에 기록했다.
+
+---
+
+> 아래는 이전 기록이며 당시 기준과 상태를 그대로 보존한다.
+
 2026-12-29 KST 갱신 · [기준 커밋 b85b654](https://github.com/hamian84/AIFSHeavyRain/commit/b85b65437704688957ab3563a4a5ee1631dded7c) · 1~7차 최적화 운영 시험 확인 / Git 반영 전
 
 ## [Unreleased] — 2026-12-28~29 1~7차 누적 최적화 [운영 부분 재수행 확인 / Git 반영 전]

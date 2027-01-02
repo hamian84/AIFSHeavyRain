@@ -1,5 +1,31 @@
 # 운영 시스템 구조 및 입출력 계약
 
+2027-01-02 KST 갱신 · [기준 커밋 a87265c](https://github.com/hamian84/AIFSHeavyRain/commit/a87265c5e9ffb94b55aaea9a0c5516c2a3b01d27) · Step10 종합판단 배치 개선 코드 작성·격리 검증 완료 / 운영 및 Git 미반영
+
+## 2027-01-02 Step10 웹 표출 구조 변경안 (코드작성·격리검증 완료 / 운영 미반영)
+
+Step10의 `func/step10/forecaster_product.py` 내 `_render_surface_candidate()`와 `_render_html()`를 변경했다. 기존 후보별 렌더링 및 데이터 계약을 유지하면서, 장문 종합판단과 상세 분석 보기를 상단 2열 배치에서 분리해 후보 workbench의 전체 너비에 출력하도록 구성한다.
+
+### 후보 화면 DOM 계층
+
+```text
+candidate-workbench
+├── hero-grid
+│   ├── overview-viewer        (후보 시간대 주요 기상장)
+│   └── decision-rail          (후보 제목, 상태, 운영 요약, 감시 정보)
+├── analysis-core-panel       (종합판단, 기본 표시)
+├── analysis-detail-disclosure (모델 강수 예측·강수 발달 환경·예보관 확인, 기본 접힘)
+└── 이후 기존 강수 감시 신호체인과 후속 상세분석
+```
+
+- 본문은 15px, 모바일(760px 이하) 14px이며 종합판단 줄 간격 1.72와 문단 간격 11px을 적용한다. 기존 상단 반응형 전환 기준과 일기도 선택·팝업·후속 상세분석 JavaScript는 유지한다.
+- `TEMPLATE_IDENTITY`는 v43-full-width-assessment로 갱신하고 생성기 버전·JSON 스키마·판정·근거 참조·Step01~09는 변경하지 않는다. 기존 `</head>`, `</main>` 이력 삽입점도 유지한다.
+- 운영 재검증은 기존 Step10 입력 산출물이 유효하면 AI를 다시 실행하지 않고 수행할 수 있다. 수정 코드는 격리 렌더링 검증을 완료했으나 실제 운영 화면은 아직 검증하지 않았다.
+
+---
+
+> 아래는 이전 기록이며 당시 기준과 상태를 그대로 보존한다.
+
 2026-12-29 KST 갱신 · [기준 커밋 b85b654](https://github.com/hamian84/AIFSHeavyRain/commit/b85b65437704688957ab3563a4a5ee1631dded7c) · 1~7차 최적화 운영 시험 확인 / Git 반영 전
 
 ## 2026-12-28~29 최적화 이후 실행 구조 및 경계
